@@ -2,10 +2,6 @@
   "version": "0.0.70",
   "type": "module",
   "scripts": {
-    "yandbox" : "node YandBox.js",
-    "clear" : "node YandBox.js reset",
-    "reset" : "node YandBox.js reset",
-    "new" : "node YandBox.js new"
-
+    "yandbox" : "node YandBox.js"
   }
 }
