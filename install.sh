@@ -59,10 +59,18 @@ create_command_links() {
         wrapper="$INSTALL_DIR/wrappers/$cmd"
         mkdir -p "$INSTALL_DIR/wrappers"
         
-        cat > "$wrapper" << EOF
+        if [ "$USE_CALLER_DIR" = true ]; then
+            cat > "$wrapper" << EOF
 #!/bin/sh
 exec node "$src_path" "\$@"
 EOF
+        else
+            cat > "$wrapper" << EOF
+#!/bin/sh
+cd "$INSTALL_DIR" || exit 1
+exec node "$src_path" "\$@"
+EOF
+        fi
         
         chmod +x "$wrapper"
         
@@ -105,6 +113,7 @@ show_help() {
     echo "  --node           Auto-install Node.js if missing"
     echo "  --force          Force update without asking"
     echo "  --remove         Remove existing installation"
+    echo "  --caller-dir     Run from the caller's directory (default: install directory)"
     echo ""
     echo "Commands created:"
     for cmd in $NODE_ENTRY_POINTS_CMD; do
@@ -116,6 +125,7 @@ show_help() {
 # Parse arguments
 FORCE_UPDATE=false
 FORCE_REMOVE=false
+USE_CALLER_DIR=false
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) show_help; exit 0 ;;
@@ -126,6 +136,7 @@ while [ $# -gt 0 ]; do
         --message) BUILD_MESSAGE_MODE=true ;;
         --force|-f) FORCE_UPDATE=true ;;
         --remove|-r) FORCE_REMOVE=true ;;
+        --caller-dir|--cwd-caller) USE_CALLER_DIR=true ;;
         *) ;;
     esac
     shift
