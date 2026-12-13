@@ -7,6 +7,190 @@ import readline from 'readline';
 import EasyAI from '/usr/local/etc/EasyAI/EasyAI.js';
 import PageRefiner from './._/PageRefiner.js';
 import SmallModel from './._/._/refiners/SmallModel.js';
+import os from 'os';
+import { fileURLToPath } from 'url';
+import { mkdirSync, openSync, closeSync, statSync, readdirSync } from 'fs';
+
+// ============ GLOBAL CONFIG, INSTANCES AND LOCKS ============
+// Keys / configurations are GLOBAL (one file shared by every instance).
+// Each instance is a directory ("node YandBox.js myapp" -> ./myapp) that holds its own
+// pages, versions, chat history, costs... The process chdir()s into it and a lock file
+// guarantees that only ONE process works in the same directory at a time.
+const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
+const GLOBAL_DIR = path.join(os.homedir(), '.yandbox');
+const GLOBAL_CONFIG_PATH = path.join(GLOBAL_DIR, 'yandbox-config.json');
+const INSTANCES_ROOT = process.cwd();
+const LOCK_FILE = '.yandbox.lock';
+const RESERVED_NAMES = ['new', 'reset', 'keys', 'models'];
+const HELD_LOCKS = new Set();
+const APP = {
+    yandbox: null,
+    name: null,
+    dir: null,
+    config: {},
+    notice: '',
+    startName: null,
+    startInMenu: true
+};
+
+function loadGlobalSaved() {
+    try {
+        if (existsSync(GLOBAL_CONFIG_PATH)) {
+            return JSON.parse(readFileSync(GLOBAL_CONFIG_PATH, 'utf8'));
+        }
+    } catch (err) {}
+    return {};
+}
+
+function writeGlobalSaved(saved) {
+    mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(GLOBAL_CONFIG_PATH, JSON.stringify(saved, null, 2), { mode: 0o600 });
+}
+
+// One-time import of the old per-folder yandbox-config.json (keys/configs) into the global file
+function migrateLegacyConfig() {
+    mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
+    if (existsSync(GLOBAL_CONFIG_PATH)) return;
+    const candidates = [
+        path.join(INSTANCES_ROOT, 'yandbox-config.json'),
+        path.join(APP_DIR, 'yandbox-config.json')
+    ];
+    for (const file of candidates) {
+        try {
+            if (!existsSync(file)) continue;
+            const old = JSON.parse(readFileSync(file, 'utf8'));
+            if (!old.configs && !old.keys) continue;
+            writeGlobalSaved({
+                configs: old.configs,
+                keys: old.keys,
+                activeConfig: old.activeConfig,
+                generationMode: old.generationMode,
+                allowedDomains: old.allowedDomains
+            });
+            console.log('\x1b[32m✓ Existing configuration imported to ' + GLOBAL_CONFIG_PATH + '\x1b[0m');
+            return;
+        } catch (err) {}
+    }
+}
+
+function validateInstanceName(name) {
+    if (!name || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) {
+        return 'Invalid instance name (letters, numbers, "-" and "_", max 64 chars)';
+    }
+    if (RESERVED_NAMES.includes(name)) return '"' + name + '" is a reserved word';
+    return null;
+}
+
+function instanceDir(name) {
+    return path.join(INSTANCES_ROOT, name);
+}
+
+function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        return err.code === 'EPERM';
+    }
+}
+
+function readLock(dir) {
+    try {
+        return JSON.parse(readFileSync(path.join(dir, LOCK_FILE), 'utf8'));
+    } catch (err) {
+        return null;
+    }
+}
+
+// Live process (other than us) that owns the lock of this directory, or null
+function lockOwner(dir) {
+    const info = readLock(dir);
+    if (info && info.pid && info.pid !== process.pid && isPidAlive(info.pid)) return info;
+    return null;
+}
+
+// Atomic lock (O_EXCL). Stale locks (owner process is gone) are taken over.
+// Returns { ok: true } or { ok: false, pid, since }
+function acquireLock(dir) {
+    if (HELD_LOCKS.has(dir)) return { ok: true };
+    mkdirSync(dir, { recursive: true });
+    const lockPath = path.join(dir, LOCK_FILE);
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            const fd = openSync(lockPath, 'wx');
+            writeFileSync(fd, JSON.stringify({ pid: process.pid, since: new Date().toISOString() }));
+            closeSync(fd);
+            HELD_LOCKS.add(dir);
+            return { ok: true };
+        } catch (err) {
+            if (err.code !== 'EEXIST') throw err;
+        }
+        const info = readLock(dir);
+        if (info && info.pid === process.pid) {
+            HELD_LOCKS.add(dir);
+            return { ok: true };
+        }
+        if (info && info.pid && isPidAlive(info.pid)) {
+            return { ok: false, pid: info.pid, since: info.since };
+        }
+        if (!info) {
+            // empty/unreadable lock: it may be written right now by another process
+            let young = false;
+            try { young = Date.now() - statSync(lockPath).mtimeMs < 2000; } catch (err) {}
+            if (young) return { ok: false, pid: null, since: null };
+        }
+        // stale lock: remove it only if it is still the same one, then retry
+        const again = readLock(dir);
+        if ((again && info && again.pid === info.pid) || (!again && !info)) {
+            try { unlinkSync(lockPath); } catch (err) {}
+        }
+    }
+    return { ok: false, pid: null, since: null };
+}
+
+function releaseLock(dir) {
+    if (!dir || !HELD_LOCKS.has(dir)) return;
+    HELD_LOCKS.delete(dir);
+    const info = readLock(dir);
+    if (info && info.pid === process.pid) {
+        try { unlinkSync(path.join(dir, LOCK_FILE)); } catch (err) {}
+    }
+}
+
+// Whatever way the process ends, free the locks it holds
+process.on('exit', () => {
+    [...HELD_LOCKS].forEach(d => releaseLock(d));
+});
+
+function lockMessage(name, lock) {
+    return 'Instance "' + name + '" is already being used by another process' +
+        (lock.pid ? ' (PID ' + lock.pid + (lock.since ? ', since ' + lock.since : '') + ')' : '') +
+        '. If that process is really gone, delete ' + path.join(instanceDir(name), LOCK_FILE);
+}
+
+// For CLI commands that touch an instance folder (new / reset / --clear)
+function guardInstanceDir(dir) {
+    if (!existsSync(dir)) return;
+    const lock = acquireLock(dir);
+    if (!lock.ok) {
+        console.log('\x1b[31m✗ ' + lockMessage(path.basename(dir), lock) + '\x1b[0m');
+        process.exit(1);
+    }
+}
+
+function listInstances() {
+    let names = [];
+    try {
+        names = readdirSync(INSTANCES_ROOT, { withFileTypes: true })
+            .filter(d => d.isDirectory() && !validateInstanceName(d.name) && (
+                existsSync(path.join(INSTANCES_ROOT, d.name, 'yandbox-config.json')) ||
+                existsSync(path.join(INSTANCES_ROOT, d.name, LOCK_FILE))
+            ))
+            .map(d => d.name);
+    } catch (err) {}
+    return names.sort();
+}
 
 class YandBox {
     
@@ -17,7 +201,7 @@ class YandBox {
         this.versionsPath = path.join(process.cwd(), 'yandbox-versions.json');
         this.chatHistoryPath = path.join(process.cwd(), 'yandbox-chat-history.json');
         
-        const saved = this.loadConfig();
+        const saved = this._withGlobalConfig(this.loadConfig());
         
         // Migrate old format if needed
         if (!saved.configs && saved.keys) {
@@ -358,9 +542,8 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
     }
 
     saveConfig() {
+        // configs/activeConfig are GLOBAL and only written by explicit config edits (menu / CLI)
         this.saveConfigData({
-            configs: this.configs,
-            activeConfig: this.activeConfigName,
             totalCost: this.totalCost,
             requests: this.requests.slice(-50),
             generationMode: this.generationMode,
@@ -369,7 +552,17 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
     }
 
     saveConfigData(data) {
-        writeFileSync(this.tokenPath, JSON.stringify(data, null, 2));
+        // Keys/configs go to the GLOBAL file (shared by all instances); the rest stays in the instance dir
+        if (data.configs !== undefined || data.activeConfig !== undefined) {
+            const g = loadGlobalSaved();
+            if (data.configs !== undefined) g.configs = data.configs;
+            if (data.activeConfig !== undefined) g.activeConfig = data.activeConfig;
+            writeGlobalSaved(g);
+        }
+        const instanceData = { ...data };
+        delete instanceData.configs;
+        delete instanceData.activeConfig;
+        writeFileSync(this.tokenPath, JSON.stringify(instanceData, null, 2));
         
         const log = {
             totalCost: data.totalCost || this.totalCost,
@@ -422,6 +615,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             const modeColor = modeColors[this.generationMode] || '\x1b[37m';
             
             const lines = [
+                ['Instance', '\x1b[36m' + path.basename(process.cwd()).substring(0, 30) + '\x1b[0m'],
                 ['Provider', providerDisplay],
                 ['Model', modelDisplay],
                 ['Mode', modeColor + this.generationMode.toUpperCase() + '\x1b[0m'],
@@ -463,10 +657,115 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             }
             
             console.log('\x1b[36m' + bot + '\x1b[0m');
+            if (process.stdin.isTTY) {
+                console.log(' \x1b[33mTab\x1b[0m menu \x1b[90m·\x1b[0m \x1b[33mi\x1b[0m instance \x1b[90m·\x1b[0m \x1b[33ms\x1b[0m config \x1b[90m·\x1b[0m \x1b[33mm\x1b[0m model \x1b[90m·\x1b[0m \x1b[33mq\x1b[0m quit');
+            }
+            if (APP.notice) console.log('\n ' + APP.notice);
         };
         
         updateHUD();
         this.hudInterval = setInterval(updateHUD, 1000);
+    }
+
+    stopHUD() {
+        if (this.hudInterval) {
+            clearInterval(this.hudInterval);
+            this.hudInterval = null;
+        }
+    }
+
+    // Global keys/configs merged with per-instance data (costs, mode, domains)
+    _withGlobalConfig(inst) {
+        const g = loadGlobalSaved();
+        return {
+            ...g,
+            ...inst,
+            configs: g.configs !== undefined ? g.configs : inst.configs,
+            activeConfig: g.activeConfig !== undefined ? g.activeConfig : inst.activeConfig
+        };
+    }
+
+    // Re-read the GLOBAL configs from disk and rebuild the AI client (used by the menu)
+    reloadConfigs() {
+        const g = loadGlobalSaved();
+        this.configs = g.configs || {};
+        this.activeConfigName = g.activeConfig || null;
+        this._applyActiveConfig();
+
+        if (!this.model && this.provider) {
+            if (this.provider === 'deepseek') {
+                this.model = 'deepseek-v4-flash';
+            } else if (this.provider === 'deepinfra') {
+                this.model = 'meta-llama/Meta-Llama-3.1-8B-Instruct';
+            }
+        }
+
+        if (this.provider) {
+            const aiConfig = {};
+
+            if (this.provider === 'deepseek') {
+                aiConfig.deepseek_token = this.token;
+                aiConfig.deepseek_model = this.model;
+            } else if (this.provider === 'deepinfra') {
+                aiConfig.deepinfra_token = this.token;
+                aiConfig.deepinfra_model = this.model;
+            } else if (this.provider === 'local') {
+                aiConfig.server_url = this.serverUrl || 'http://localhost';
+                aiConfig.server_port = this.serverPort || 4000;
+                aiConfig.server_token = this.serverToken || '';
+            }
+
+            this.AI = new EasyAI(aiConfig);
+        } else {
+            this.AI = null;
+        }
+    }
+
+    _watchMainHtml() {
+        try { if (this._mainWatcher) this._mainWatcher.close(); } catch (err) {}
+        try {
+            this._mainWatcher = watch('./main.html', (eventType, filename) => {
+                if (eventType === 'change' && !this.currentGeneration) {
+                    try {
+                        const updatedHtml = readFileSync('./main.html', 'utf8');
+                        this.broadcastSSE({ type: 'update-html', html: updatedHtml });
+                    } catch (err) {}
+                }
+            });
+        } catch (err) {}
+    }
+
+    // Move this running process (same server/port/browser tabs) to another instance directory.
+    // The caller already holds the lock of `dir` and releases the previous one afterwards.
+    async switchInstance(dir) {
+        try { if (this._mainWatcher) this._mainWatcher.close(); } catch (err) {}
+        this.saveConfig();
+
+        process.chdir(dir);
+        this.tokenPath = path.join(process.cwd(), 'yandbox-config.json');
+        this.logPath = path.join(process.cwd(), 'yandbox-log.json');
+        this.versionsPath = path.join(process.cwd(), 'yandbox-versions.json');
+        this.chatHistoryPath = path.join(process.cwd(), 'yandbox-chat-history.json');
+
+        const saved = this._withGlobalConfig(this.loadConfig());
+        this.totalCost = saved.totalCost || 0;
+        this.sessionCost = 0;
+        this.requests = saved.requests || [];
+        this.generationMode = saved.generationMode || 'balanced';
+        this.allowedDomains = saved.allowedDomains || [];
+        this.requestCount = 0;
+        this.versions = [];
+        this.loadVersions();
+        this.chatHistory = this.loadChatHistory();
+        this.saveConfig();
+
+        await this.ensureBaseFiles();
+        this._watchMainHtml();
+
+        // open browser tabs follow the switch
+        try {
+            this.broadcastSSE({ type: 'update-html', html: readFileSync('./main.html', 'utf8') });
+        } catch (err) {}
     }
 
     async ensureBaseFiles() {
@@ -477,7 +776,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             const rootPath = path.join(rootDir, file);
             if (!existsSync(rootPath)) {
                 const baseName = path.basename(file, '.html');
-                const jsPath = path.join(rootDir, '._', `${baseName}.js`);
+                const jsPath = path.join(APP_DIR, '._', `${baseName}.js`);
                 if (existsSync(jsPath)) {
                     try {
                         const module = await import(`file://${jsPath}`);
@@ -648,7 +947,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
         // Watch main.html for external changes
         try {
-            watch('./main.html', (eventType, filename) => {
+            this._mainWatcher = watch('./main.html', (eventType, filename) => {
                 if (eventType === 'change' && !this.currentGeneration) {
                     try {
                         const updatedHtml = readFileSync('./main.html', 'utf8');
@@ -658,6 +957,17 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             });
         } catch (err) {}
 
+        // Several instances can run at once (one process each): fall through to the next free port
+        let portTries = 0;
+        server.on('error', (err) => {
+            if (err.code === 'EADDRINUSE' && portTries < 50) {
+                portTries++;
+                this.port++;
+                server.listen(this.port, () => {});
+            } else {
+                throw err;
+            }
+        });
         server.listen(this.port, () => {});
     }
 
@@ -1289,6 +1599,7 @@ async function question(q) {
         input: process.stdin,
         output: process.stdout
     });
+    rl.on('SIGINT', () => { rl.close(); process.exit(0); });
     return new Promise(resolve => rl.question(q, ans => {
         rl.close();
         resolve(ans);
@@ -1332,7 +1643,7 @@ async function selectModel(provider) {
 }
 
 async function manageKeys() {
-    const tokenPath = path.join(process.cwd(), 'yandbox-config.json');
+    const tokenPath = GLOBAL_CONFIG_PATH;
     let saved = existsSync(tokenPath) ? JSON.parse(readFileSync(tokenPath, 'utf8')) : {};
     
     if (!saved.configs && saved.keys) {
@@ -1529,11 +1840,468 @@ async function manageKeys() {
     return false;
 }
 
+// ---------- Interactive navigation: status <-> menu ----------
+// Two screens, one keypress apart:
+//   STATUS (costs HUD)  --Tab-->  MENU  --Tab/Esc-->  STATUS
+// Every menu shortcut also works straight from the status screen.
+// To customize the menu just edit MENU_ITEMS below:
+//   { key: 'x', keyLabel: 'x', label: 'My entry', run: async () => { ...; return 'status'; } }
+// run() may return 'status' (go to the cost screen) or nothing (stay where you are).
+const BOX_W = 58;
+const stripAnsi = s => s.replace(/\x1b\[[0-9;]*m/g, '');
+const clip = (s, n) => (String(s).length > n ? String(s).substring(0, n - 1) + '…' : String(s));
+
+function readKey() {
+    return new Promise(resolve => {
+        if (!process.stdin.isTTY) {
+            // no keyboard mode: fall back to line input (type a shortcut and Enter)
+            question('').then(ans => {
+                const s = (ans || '').trim();
+                resolve({ name: s ? s.toLowerCase() : 'return', ch: s });
+            });
+            return;
+        }
+        readline.emitKeypressEvents(process.stdin);
+        process.stdin.setRawMode(true);
+        process.stdin.resume();
+        const onKey = (str, key) => {
+            process.stdin.removeListener('keypress', onKey);
+            key = key || {};
+            if (key.ctrl && key.name === 'c') {
+                try { process.stdin.setRawMode(false); } catch (err) {}
+                process.exit(0);
+            }
+            resolve({ name: key.name || str, ch: str || '' });
+        };
+        process.stdin.on('keypress', onKey);
+    });
+}
+
+function setNotice(text, ok = true) {
+    APP.notice = (ok ? '\x1b[32m✓ ' : '\x1b[31m✗ ') + text + '\x1b[0m';
+}
+
+function generationBusy() {
+    if (APP.yandbox && APP.yandbox.currentGeneration) {
+        setNotice('A generation is in progress - wait for it or cancel it first', false);
+        return true;
+    }
+    return false;
+}
+
+function drawBox(title, sections) {
+    const w = BOX_W;
+    const row = (text) => {
+        const pad = Math.max(0, w - 2 - stripAnsi(text).length);
+        return '\x1b[36m║\x1b[0m' + text + ' '.repeat(pad) + '\x1b[36m║\x1b[0m';
+    };
+    const out = [];
+    out.push('\x1b[36m╔' + '═'.repeat(w - 2) + '╗\x1b[0m');
+    out.push(row('  \x1b[1m' + title + '\x1b[0m'));
+    for (const lines of sections) {
+        if (!lines || lines.length === 0) continue;
+        out.push('\x1b[36m╠' + '═'.repeat(w - 2) + '╣\x1b[0m');
+        lines.forEach(l => out.push(row(l)));
+    }
+    out.push('\x1b[36m╚' + '═'.repeat(w - 2) + '╝\x1b[0m');
+    return out.join('\n');
+}
+
+// Generic list: arrows + Enter, item shortcut keys, 1-9, Tab/Esc = back (returns null)
+async function selectItem({ title, info = [], items, initial = 0, hint }) {
+    if (!items || items.length === 0) return null;
+    let cursor = Math.min(Math.max(initial, 0), items.length - 1);
+    const inner = BOX_W - 2;
+    while (true) {
+        const maxRows = Math.max(5, (process.stdout.rows || 24) - info.length - 9);
+        const start = items.length > maxRows
+            ? Math.min(Math.max(cursor - Math.floor(maxRows / 2), 0), items.length - maxRows)
+            : 0;
+        const rows = items.slice(start, start + maxRows).map((it, i) => {
+            const sel = start + i === cursor;
+            const left = (sel ? ' ▸ ' : '   ') + clip(it.label, inner - 14);
+            const right = it.keyLabel ? it.keyLabel + ' ' : '';
+            const gap = ' '.repeat(Math.max(1, inner - left.length - right.length));
+            return sel
+                ? '\x1b[7m' + left + gap + right + '\x1b[0m'
+                : left + gap + '\x1b[90m' + right + '\x1b[0m';
+        });
+        console.clear();
+        console.log(drawBox(title, [info, rows]));
+        console.log(' \x1b[90m' + (hint || '↑/↓ move · Enter select · key = shortcut · Esc back') +
+            (items.length > maxRows ? '  (' + (cursor + 1) + '/' + items.length + ')' : '') + '\x1b[0m');
+        if (APP.notice) console.log('\n ' + APP.notice);
+
+        const k = await readKey();
+        APP.notice = '';
+        if (k.name === 'up') cursor = (cursor - 1 + items.length) % items.length;
+        else if (k.name === 'down') cursor = (cursor + 1) % items.length;
+        else if (k.name === 'pageup') cursor = Math.max(0, cursor - maxRows);
+        else if (k.name === 'pagedown') cursor = Math.min(items.length - 1, cursor + maxRows);
+        else if (k.name === 'home') cursor = 0;
+        else if (k.name === 'end') cursor = items.length - 1;
+        else if (k.name === 'return' || k.name === 'enter') return items[cursor];
+        else if (k.name === 'escape' || k.name === 'tab') return null;
+        else {
+            const hit = items.find(it => it.key && it.key === k.name);
+            if (hit) return hit;
+            if (/^[1-9]$/.test(k.ch) && items[Number(k.ch) - 1]) return items[Number(k.ch) - 1];
+        }
+    }
+}
+
+function configLabel(name, cfg, isActive) {
+    return (isActive ? '* ' : '  ') + clip(name, 10).padEnd(10) + ' ' +
+        String(cfg.provider || '?').toUpperCase().padEnd(9) + ' ' + (cfg.model || 'default');
+}
+
+function menuInfoLines() {
+    const saved = loadGlobalSaved();
+    const configs = saved.configs || {};
+    const names = Object.keys(configs);
+    const y = APP.yandbox;
+    const lines = [];
+    lines.push('  \x1b[90mInstance\x1b[0m  ' + (APP.name
+        ? '\x1b[36m' + clip(APP.name, 28) + '\x1b[0m \x1b[90m· locked by this process\x1b[0m'
+        : '\x1b[33mnone - press i to open or create one\x1b[0m'));
+    if (y) {
+        lines.push('  \x1b[90mCost    \x1b[0m  \x1b[31m$' + y.totalCost.toFixed(8) + '\x1b[0m \x1b[90mtotal ·\x1b[0m \x1b[31m$' +
+            y.sessionCost.toFixed(8) + '\x1b[0m \x1b[90msession\x1b[0m');
+    }
+    lines.push('  \x1b[90mConfigurations (global)\x1b[0m');
+    if (names.length === 0) {
+        lines.push('   \x1b[90mnone yet - press a to add one\x1b[0m');
+    }
+    names.forEach(n => {
+        const cfg = configs[n] || {};
+        const where = cfg.provider === 'local'
+            ? (cfg.serverUrl ? cfg.serverUrl + ':' + (cfg.serverPort || 4000) : 'localhost:4000')
+            : '';
+        const detail = cfg.model || where || 'default';
+        lines.push(' ' + (n === saved.activeConfig ? '\x1b[32m*\x1b[0m' : ' ') + ' ' + clip(n, 10).padEnd(10) + ' ' +
+            String(cfg.provider || '?').toUpperCase().padEnd(9) + ' ' + clip(detail, 28));
+    });
+    return lines;
+}
+
+// Arrow-key model picker. Returns the model, null (local/no model) or undefined (cancelled)
+async function pickModel(provider, current, cfgName) {
+    if (provider === 'local') {
+        console.clear();
+        console.log('\x1b[36mChanging model for: \x1b[33m' + cfgName + '\x1b[0m');
+        console.log('\x1b[90mCurrent model: ' + (current || 'none') + '\x1b[0m');
+        return await selectModel('local');
+    }
+    let models = [];
+    try { models = getModels(provider); } catch (err) {}
+    const defaultModel = provider === 'deepseek' ? 'deepseek-v4-flash' : 'meta-llama/Meta-Llama-3.1-8B-Instruct';
+    if (!Array.isArray(models) || models.length === 0) {
+        return await selectModel(provider);
+    }
+    const items = models.map(m => ({ label: m + (m === defaultModel ? '  (default)' : ''), value: m }));
+    const pick = await selectItem({
+        title: 'Model · ' + provider.toUpperCase(),
+        info: ['  Config   ' + clip(cfgName, 40), '  Current  ' + clip(current || 'default', 40)],
+        items,
+        initial: Math.max(0, models.indexOf(current || defaultModel)),
+        hint: '↑/↓ move · Enter choose · Esc cancel'
+    });
+    return pick ? pick.value : undefined;
+}
+
+// Open (create) an instance directory and work there. First call starts YandBox,
+// later calls switch the running process, always holding ONE lock per directory.
+async function openInstance(name) {
+    const bad = validateInstanceName(name);
+    if (bad) return { ok: false, error: bad };
+    const dir = instanceDir(name);
+    if (APP.dir === dir) return { ok: true, same: true };
+
+    const lock = acquireLock(dir);
+    if (!lock.ok) return { ok: false, error: lockMessage(name, lock) };
+
+    const prevDir = APP.dir;
+    try {
+        if (APP.yandbox) {
+            await APP.yandbox.switchInstance(dir);
+        } else {
+            process.chdir(dir);
+            APP.yandbox = new YandBox(APP.config);
+            APP.yandbox.stopHUD();
+        }
+    } catch (err) {
+        releaseLock(dir);
+        if (APP.yandbox && prevDir) {
+            try { await APP.yandbox.switchInstance(prevDir); } catch (e) {}
+        }
+        return { ok: false, error: err.message };
+    }
+    APP.name = name;
+    APP.dir = dir;
+    if (prevDir) releaseLock(prevDir); // free the previous directory for other processes
+    return { ok: true };
+}
+
+async function actSwitchInstance() {
+    if (generationBusy()) return;
+    const items = [{ key: 'n', keyLabel: 'n', label: '＋ New instance (type a name)', value: null }];
+    const names = listInstances();
+    if (APP.name && !names.includes(APP.name)) names.unshift(APP.name);
+    names.forEach(name => {
+        const owner = name === APP.name ? null : lockOwner(instanceDir(name));
+        let label = name;
+        if (name === APP.name) label += '  ● current';
+        else if (owner) label += '  ✖ in use (PID ' + owner.pid + ')';
+        items.push({ label, value: name });
+    });
+    const pick = await selectItem({
+        title: 'Open / switch instance',
+        info: [
+            '  \x1b[90mFolder\x1b[0m  ' + clip(INSTANCES_ROOT, 44),
+            '  \x1b[90mOne process per instance - a locked one cannot be opened\x1b[0m'
+        ],
+        items,
+        initial: Math.max(0, items.findIndex(it => it.value === APP.name)),
+        hint: '↑/↓ move · Enter open · n new · Esc back'
+    });
+    if (!pick) return;
+
+    let name = pick.value;
+    if (!name) {
+        console.clear();
+        name = ((await question('\x1b[36mNew instance name:\x1b[0m \x1b[90m> \x1b[0m')) || '').trim();
+        if (!name) return;
+    }
+    const res = await openInstance(name);
+    if (res.ok) {
+        setNotice(res.same ? 'Already working in "' + name + '"' : 'Now working in "' + name + '"');
+        return 'status';
+    }
+    setNotice(res.error, false);
+}
+
+async function actSelectConfig() {
+    if (generationBusy()) return;
+    const saved = loadGlobalSaved();
+    const configs = saved.configs || {};
+    const names = Object.keys(configs);
+    if (names.length === 0) {
+        setNotice('No configurations yet - press a to add one', false);
+        return;
+    }
+    const pick = await selectItem({
+        title: 'Select active configuration',
+        items: names.map(n => ({ label: configLabel(n, configs[n], n === saved.activeConfig), value: n })),
+        initial: Math.max(0, names.indexOf(saved.activeConfig)),
+        hint: '↑/↓ move · Enter activate · Esc back'
+    });
+    if (!pick) return;
+    saved.activeConfig = pick.value;
+    writeGlobalSaved(saved);
+    if (APP.yandbox) APP.yandbox.reloadConfigs();
+    setNotice('Active configuration: ' + pick.value);
+}
+
+async function actChangeModel() {
+    if (generationBusy()) return;
+    const saved = loadGlobalSaved();
+    const name = saved.activeConfig;
+    const cfg = name && saved.configs ? saved.configs[name] : null;
+    if (!cfg) {
+        setNotice('No active configuration - press a to add or s to select one', false);
+        return;
+    }
+    const model = await pickModel(cfg.provider, cfg.model, name);
+    if (model === undefined) return;
+    cfg.model = model || null;
+    saved.configs[name] = cfg;
+    writeGlobalSaved(saved);
+    if (APP.yandbox) APP.yandbox.reloadConfigs();
+    setNotice('Model of "' + name + '": ' + (cfg.model || 'default'));
+}
+
+async function actAddConfig() {
+    if (generationBusy()) return;
+    const provPick = await selectItem({
+        title: 'Add configuration - provider',
+        items: [
+            { label: 'DeepSeek (cloud API)', value: 'deepseek' },
+            { label: 'DeepInfra (cloud API)', value: 'deepinfra' },
+            { label: 'EasyAI Server (local/remote)', value: 'local' }
+        ],
+        hint: '↑/↓ move · Enter select · 1-3 shortcut · Esc back'
+    });
+    if (!provPick) return;
+
+    const provider = provPick.value;
+    let token = null, model = null, serverUrl = null, serverPort = null, serverToken = null;
+    console.clear();
+
+    if (provider === 'local') {
+        console.log('\x1b[36mEnter EasyAI server URL:\x1b[0m');
+        console.log('\x1b[90mExamples: localhost, http://192.168.1.100\x1b[0m');
+        serverUrl = ((await question('\x1b[90m> \x1b[0m')) || '').trim() || 'localhost';
+        console.log('\n\x1b[36mPort (Enter for default 4000):\x1b[0m');
+        const portStr = ((await question('\x1b[90m> \x1b[0m')) || '').trim();
+        serverPort = portStr ? parseInt(portStr) : 4000;
+        console.log('\n\x1b[36mServer token (Enter to skip if no auth):\x1b[0m');
+        serverToken = ((await question('\x1b[90m> \x1b[0m')) || '').trim() || null;
+        model = await selectModel('local');
+    } else {
+        console.log('\x1b[36mPaste ' + (provider === 'deepseek' ? 'DeepSeek' : 'DeepInfra') + ' API token:\x1b[0m');
+        if (provider === 'deepseek') console.log('\x1b[90m(Starts with sk-...)\x1b[0m');
+        token = ((await question('\x1b[90m> \x1b[0m')) || '').trim();
+        if (!token) {
+            setNotice('No token provided - nothing saved', false);
+            return;
+        }
+        const picked = await pickModel(provider, null, '(new)');
+        model = picked === undefined
+            ? (provider === 'deepseek' ? 'deepseek-v4-flash' : 'meta-llama/Meta-Llama-3.1-8B-Instruct')
+            : picked;
+    }
+
+    const name = (((await question('\n\x1b[36mConfiguration name (Enter for default):\x1b[0m \x1b[90m> \x1b[0m')) || '').trim()) || 'default';
+    const saved = loadGlobalSaved();
+    saved.configs = saved.configs || {};
+    saved.configs[name] = { provider, token, model, serverUrl, serverPort, serverToken };
+    if (!saved.activeConfig || !saved.configs[saved.activeConfig]) saved.activeConfig = name;
+    writeGlobalSaved(saved);
+    if (APP.yandbox) APP.yandbox.reloadConfigs();
+    setNotice(saved.activeConfig === name
+        ? 'Configuration "' + name + '" saved and active'
+        : 'Configuration "' + name + '" saved - press s to activate it');
+}
+
+async function actDeleteConfig() {
+    if (generationBusy()) return;
+    const saved = loadGlobalSaved();
+    const configs = saved.configs || {};
+    const names = Object.keys(configs);
+    if (names.length === 0) {
+        setNotice('No configurations to delete', false);
+        return;
+    }
+    const pick = await selectItem({
+        title: 'Delete configuration',
+        items: names.map(n => ({ label: configLabel(n, configs[n], n === saved.activeConfig), value: n })),
+        initial: 0,
+        hint: '↑/↓ move · Enter delete (asks to confirm) · Esc back'
+    });
+    if (!pick) return;
+    console.log('\n \x1b[33mDelete "' + pick.value + '"? [y/N]\x1b[0m');
+    const k = await readKey();
+    if (k.name !== 'y') {
+        setNotice('Cancelled', false);
+        return;
+    }
+    delete configs[pick.value];
+    saved.configs = configs;
+    if (saved.activeConfig === pick.value) saved.activeConfig = Object.keys(configs)[0] || null;
+    writeGlobalSaved(saved);
+    if (APP.yandbox) APP.yandbox.reloadConfigs();
+    setNotice('Configuration "' + pick.value + '" deleted');
+}
+
+async function actQuit() {
+    if (APP.yandbox && APP.yandbox.currentGeneration) {
+        console.log('\n \x1b[33mA generation is in progress. Quit anyway? [y/N]\x1b[0m');
+        const k = await readKey();
+        if (k.name !== 'y') return;
+    }
+    console.clear();
+    console.log('\x1b[90mBye!\x1b[0m');
+    process.exit(0);
+}
+
+const MENU_ITEMS = [
+    { keyLabel: 'Tab', label: 'Status & cost',          run: () => 'status' },
+    { key: 'i', keyLabel: 'i', label: 'Open / switch instance', run: actSwitchInstance },
+    { key: 's', keyLabel: 's', label: 'Select configuration',   run: actSelectConfig },
+    { key: 'm', keyLabel: 'm', label: 'Change model',           run: actChangeModel },
+    { key: 'a', keyLabel: 'a', label: 'Add configuration',      run: actAddConfig },
+    { key: 'd', keyLabel: 'd', label: 'Delete configuration',   run: actDeleteConfig },
+    { key: 'q', keyLabel: 'q', label: 'Quit',                   run: actQuit }
+];
+
+async function statusScreen() {
+    const y = APP.yandbox;
+    if (!process.stdin.isTTY) {
+        await new Promise(() => {}); // headless (no keyboard): keep serving, the HUD keeps refreshing
+    }
+    y.stopHUD();
+    y.startHUD();
+    const k = await readKey();
+    y.stopHUD();
+    APP.notice = '';
+    if (k.name === 'tab' || k.name === 'return' || k.name === 'enter' || k.name === 'space') return 'menu';
+    const item = MENU_ITEMS.find(it => it.key && it.key === k.name);
+    if (item) {
+        const next = await item.run();
+        if (next === 'menu') return 'menu';
+    }
+    return 'status';
+}
+
+async function menuScreen() {
+    if (APP.yandbox) APP.yandbox.stopHUD();
+    const pick = await selectItem({
+        title: 'YandBox · Menu',
+        info: menuInfoLines(),
+        items: MENU_ITEMS,
+        hint: '↑/↓ move · Enter select · key = shortcut · Tab/Esc → status'
+    });
+    const next = await (pick || MENU_ITEMS[0]).run();
+    if (next === 'status') {
+        if (APP.yandbox) return 'status';
+        setNotice('Open an instance first - press i', false);
+    }
+    return 'menu';
+}
+
+async function runApp(config) {
+    APP.config = config;
+    ['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(sig => process.on(sig, () => process.exit(0)));
+
+    if (APP.startName) {
+        const res = await openInstance(APP.startName);
+        if (!res.ok) {
+            console.log('\x1b[31m✗ ' + res.error + '\x1b[0m');
+            if (!process.stdin.isTTY) process.exit(1);
+            setNotice(res.error, false);
+            APP.startInMenu = true;
+        }
+    }
+
+    let screen = (APP.yandbox && !APP.startInMenu) ? 'status' : 'menu';
+    while (true) {
+        try {
+            screen = screen === 'status' ? await statusScreen() : await menuScreen();
+        } catch (err) {
+            setNotice(err.message, false);
+            screen = APP.yandbox ? 'status' : 'menu';
+        }
+    }
+}
+
 async function parseArgs() {
     const args = process.argv.slice(2);
     const config = {};
-    const tokenPath = path.join(process.cwd(), 'yandbox-config.json');
+    migrateLegacyConfig();
+    const tokenPath = GLOBAL_CONFIG_PATH;
     let saved = existsSync(tokenPath) ? JSON.parse(readFileSync(tokenPath, 'utf8')) : {};
+
+    // Instance = first positional arg (node YandBox.js myapp -> ./myapp). Commands keep working.
+    // No name (or keys/models) -> start in the config menu, where an instance can be opened.
+    const instanceName = args.find(a => !a.startsWith('--') && !a.startsWith('sk-') && !RESERVED_NAMES.includes(a)) || null;
+    const startInMenu = !instanceName || args.includes('keys') || args.includes('models');
+    const targetDir = instanceName ? instanceDir(instanceName) : process.cwd();
+    if (instanceName && validateInstanceName(instanceName)) {
+        console.log('\x1b[31m✗ ' + validateInstanceName(instanceName) + '\x1b[0m');
+        process.exit(1);
+    }
+    APP.startName = instanceName;
+    APP.startInMenu = startInMenu;
     
     if (!saved.configs && saved.keys) {
         saved.configs = {};
@@ -1554,13 +2322,14 @@ async function parseArgs() {
     }
     
     if (args.includes('new')) {
+        if (instanceName) guardInstanceDir(targetDir);
         console.log('\x1b[33m🆕 Starting fresh with new HTML pages...\x1b[0m\n');
         
         const htmlFiles = ['index.html', 'chat.html', 'main.html'];
         let removed = 0;
         
         for (const file of htmlFiles) {
-            const filePath = path.join(process.cwd(), file);
+            const filePath = path.join(targetDir, file);
             if (existsSync(filePath)) {
                 try {
                     unlinkSync(filePath);
@@ -1582,6 +2351,7 @@ async function parseArgs() {
     }
     
     if (args.includes('reset')) {
+        if (instanceName) guardInstanceDir(targetDir);
         console.log('\x1b[33m🔄 Resetting YandBox...\x1b[0m\n');
         
         const filesToRemove = ['index.html', 'chat.html', 'main.html'];
@@ -1589,7 +2359,7 @@ async function parseArgs() {
         let removed = 0;
         
         for (const file of [...filesToRemove, ...jsonFiles]) {
-            const filePath = path.join(process.cwd(), file);
+            const filePath = path.join(targetDir, file);
             if (existsSync(filePath)) {
                 try {
                     unlinkSync(filePath);
@@ -1610,15 +2380,22 @@ async function parseArgs() {
         process.exit(0);
     }
     
-    if (args.includes('keys') || args.includes('models')) {
-        await manageKeys();
-        saved = existsSync(tokenPath) ? JSON.parse(readFileSync(tokenPath, 'utf8')) : {};
-        if (saved.activeConfig && saved.configs?.[saved.activeConfig]) {
-            return config;
-        }
+    // 'keys' / 'models' now open the interactive menu first (see startInMenu above)
+    
+    if (args.includes('--clear') && instanceName) {
+        guardInstanceDir(targetDir);
+        const clearPath = path.join(targetDir, 'yandbox-config.json');
+        try {
+            if (existsSync(clearPath)) {
+                const old = JSON.parse(readFileSync(clearPath, 'utf8'));
+                delete old.requests;
+                writeFileSync(clearPath, JSON.stringify(old, null, 2));
+            }
+        } catch (err) {}
+        console.log('\x1b[32m✓ Logs cleared (configurations preserved)\x1b[0m');
         process.exit(0);
     }
-    
+
     if (args.includes('--clear')) {
         writeFileSync(tokenPath, JSON.stringify({ 
             configs: saved.configs || {}, 
@@ -1635,18 +2412,27 @@ async function parseArgs() {
         if (arg.startsWith('--port=')) {
             config.port = parseInt(arg.split('=')[1]);
         }
+        if (arg.startsWith('--config=')) {
+            const cfgName = arg.split('=')[1];
+            if (saved.configs && saved.configs[cfgName]) {
+                saved.activeConfig = cfgName;
+                writeFileSync(tokenPath, JSON.stringify(saved, null, 2));
+                console.log(`\n\x1b[32m✓ Activated configuration: ${cfgName}\x1b[0m\n`);
+            } else {
+                console.log(`\n\x1b[31m✗ Configuration not found: ${cfgName}\x1b[0m\n`);
+            }
+        }
         if (arg.startsWith('--mode=')) {
             const mode = arg.split('=')[1];
             if (['vanilla', 'balanced', 'external'].includes(mode)) {
-                saved.generationMode = mode;
-                writeFileSync(tokenPath, JSON.stringify(saved, null, 2));
+                config.generationMode = mode; // applied (and saved) by the instance that starts
                 console.log(`\n\x1b[32m✓ Generation mode set to: ${mode}\x1b[0m\n`);
             }
         }
     }
 
     for (const arg of args) {
-        if (!arg.startsWith('--')) {
+        if (arg.startsWith('sk-')) { // legacy: a DeepSeek token on the command line; any other word is an instance name
             const configs = saved.configs || {};
             
             if (configs[arg]) {
@@ -1678,7 +2464,7 @@ async function parseArgs() {
         }
     }
 
-    if (!saved.activeConfig || !saved.configs?.[saved.activeConfig]) {
+    if (!startInMenu && (!saved.activeConfig || !saved.configs?.[saved.activeConfig])) {
         console.log('\x1b[33mNo API configuration found.\x1b[0m\n');
         console.log('\x1b[36mChoose provider type:\x1b[0m');
         console.log('  \x1b[33m1\x1b[0m. DeepSeek (cloud API)');
@@ -1756,7 +2542,7 @@ async function parseArgs() {
 // Start the application
 if (import.meta.url === `file://${process.argv[1]}`) {
     const config = await parseArgs();
-    const yandbox = new YandBox(config);
+    runApp(config).catch(err => { console.error(err); process.exit(1); });
 }
 
 export default YandBox;
