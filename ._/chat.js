@@ -254,6 +254,11 @@ const html = `<!DOCTYPE html>
         height: 26px;
         line-height: 26px;
         max-width: 150px;
+        /* Each chip hugs its OWN text: it no longer stretches to the width of the
+           other chip sharing its grid column, so a short name never gets a big
+           empty pill just because the chip above it is long. */
+        width: max-content;
+        justify-self: start;
         padding: 0 11px;
         border-radius: 999px;
         background: #e6ecf7;
@@ -490,16 +495,27 @@ const html = `<!DOCTYPE html>
     }
     #yb-drafts-msg.show { opacity: 1; transform: none; }
 
-    /* ---------- Chip drag-to-reorder + manage button on the edit chip ---------- */
+    /* ---------- Chip drag-to-reorder (ghost + placeholder) + manage button ---------- */
     .yb-chip.dragging {
-        transition: box-shadow 0.2s, opacity 0.2s, background 0.15s, color 0.15s;
-        opacity: 1;
         background: #3b5bff;
         color: #ffffff;
         box-shadow: 0 12px 26px rgba(47,79,224,.45);
-        z-index: 5;
-        pointer-events: none;
         cursor: grabbing;
+        user-select: none;
+        pointer-events: none;
+        will-change: transform;
+        z-index: 2147483000;
+    }
+    .yb-chip.yb-ph {
+        background: transparent !important;
+        color: transparent !important;
+        border: 0;
+        box-shadow: inset 0 0 0 1.5px #c7d6ff;
+        pointer-events: none;
+        cursor: default;
+        opacity: 0.9;
+        transition: none !important;
+        overflow: hidden;
     }
     .yb-chip.edit {
         display: flex;
@@ -966,51 +982,224 @@ const html = `<!DOCTYPE html>
         ybSaveOrder();
     }
 
-    // Move the dragged chip inside the strip depending on the pointer position
-    var ybLastReorder = 0;
-    function ybReorderMove(chip, x, y) {
-        if (!chip || !draftsStrip) return;
-        if (Date.now() - ybLastReorder < 140) return;
-        var el = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
-        var target = (el && el.closest) ? el.closest('.yb-chip') : null;
-        if (!target || target === chip || target.classList.contains('edit')) return;
-        var r = target.getBoundingClientRect();
-        var ref;
-        if (x < r.left + r.width / 2) {
-            if (target.previousSibling === chip) return;
-            ref = target;
-        } else {
-            if (target.nextSibling === chip) return;
-            ref = target.nextSibling;
-        }
-        // Soft reorder (FLIP): remember positions, move in the DOM, then slide the chips to the new spots
-        var chips = draftsStrip.querySelectorAll('.yb-chip');
+    // ---------- Draft chip drag-and-drop (ghost + placeholder, FLIP for the rest) ----------
+    // A dragged chip lifts out of the flow into a fixed ghost that follows the
+    // pointer 1:1 (transform only - no layout thrash, no throttle). A hidden
+    // placeholder keeps the slot in the strip: it is what gets reordered as the
+    // pointer crosses chip midpoints, while the other chips slide smoothly with
+    // a FLIP animation. Auto-scroll keeps the strip moving near the edges so a
+    // chip can be dropped far out of view without any hiccup.
+    var ybDrag = null;          // active chip drag state
+    var ybPending = null;       // mousedown on a chip, waiting for the drag threshold
+    var ybStripScroll = null;   // background drag of the strip (scroll)
+    var ybChipDragMoved = false;
+
+    function ybMovePlaceholder(ph, ref) {
+        var strip = ph.parentNode;
+        if (!strip) return;
+        var chips = strip.querySelectorAll('.yb-chip');
         var before = [];
         for (var i = 0; i < chips.length; i++) {
-            if (chips[i] !== chip) before.push({ el: chips[i], rect: chips[i].getBoundingClientRect() });
+            var c = chips[i];
+            if (c === ph || c === ybDrag.chip) continue;
+            var r = c.getBoundingClientRect();
+            before.push({ el: c, left: r.left, top: r.top });
         }
-        draftsStrip.insertBefore(chip, ref);
-        ybLastReorder = Date.now();
-        before.forEach(function(b){
-            var n = b.el.getBoundingClientRect();
-            var dx = b.rect.left - n.left;
-            var dy = b.rect.top - n.top;
-            if (!dx && !dy) return;
+        if (ref) strip.insertBefore(ph, ref);
+        else strip.appendChild(ph);
+        for (var j = 0; j < before.length; j++) {
+            var b = before[j];
+            var nr = b.el.getBoundingClientRect();
+            var dx = b.left - nr.left;
+            var dy = b.top - nr.top;
+            if (!dx && !dy) continue;
             b.el.style.transition = 'none';
             b.el.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
             void b.el.offsetWidth;
             b.el.style.transition = '';
             b.el.style.transform = '';
-        });
+        }
     }
 
-    // Read the chips order from the strip, update the list and persist it
+    function ybUpdateDropTarget() {
+        if (!ybDrag) return;
+        var strip = ybDrag.placeholder.parentNode;
+        if (!strip) return;
+        var px = ybDrag.pointerX, py = ybDrag.pointerY;
+        var hit = document.elementFromPoint ? document.elementFromPoint(px, py) : null;
+        var target = (hit && hit.closest) ? hit.closest('.yb-chip') : null;
+        if (target === ybDrag.placeholder || target === ybDrag.chip) target = null;
+        if (target && target.classList && target.classList.contains('edit')) target = null;
+        if (!target) {
+            // pointer over the strip padding / gap / outside the strip (auto-scrolling):
+            // fall back to the nearest chip so the drag still reaches the first and last slots
+            var chips = strip.querySelectorAll('.yb-chip');
+            var best = Infinity;
+            for (var i = 0; i < chips.length; i++) {
+                var c = chips[i];
+                if (c === ybDrag.placeholder || c === ybDrag.chip) continue;
+                if (c.classList.contains('edit')) continue;
+                var r = c.getBoundingClientRect();
+                var dx = px < r.left ? r.left - px : (px > r.right ? px - r.right : 0);
+                var dy = py < r.top ? r.top - py : (py > r.bottom ? py - r.bottom : 0);
+                var d = dx * dx + dy * dy;
+                if (d < best) { best = d; target = c; }
+            }
+            if (!target || best > 260 * 260) return;
+        }
+        var tr = target.getBoundingClientRect();
+        var ph = ybDrag.placeholder;
+        if (px < tr.left + tr.width / 2) {
+            if (target.previousSibling === ph) return;
+            ybMovePlaceholder(ph, target);
+        } else {
+            if (target.nextSibling === ph) return;
+            ybMovePlaceholder(ph, target.nextSibling);
+        }
+    }
+
+    function ybAutoScrollTick() {
+        if (!ybDrag) return;
+        ybDrag.raf = null;
+        var strip = ybDrag.placeholder.parentNode;
+        if (!strip) return;
+        var sr = strip.getBoundingClientRect();
+        var ZONE = 44, MAX = 16;
+        var speed = 0;
+        if (ybDrag.pointerX < sr.left + ZONE) {
+            speed = -Math.min(1, (sr.left + ZONE - ybDrag.pointerX) / ZONE) * MAX;
+        } else if (ybDrag.pointerX > sr.right - ZONE) {
+            speed = Math.min(1, (ybDrag.pointerX - (sr.right - ZONE)) / ZONE) * MAX;
+        }
+        if (speed) {
+            var prev = strip.scrollLeft;
+            strip.scrollLeft = prev + speed;
+            if (strip.scrollLeft !== prev) ybUpdateDropTarget();
+        }
+        ybDrag.raf = requestAnimationFrame(ybAutoScrollTick);
+    }
+
+    function ybStartChipDrag(chip, clientX, clientY) {
+        var rc = chip.getBoundingClientRect();
+        var parent = chip.parentNode;
+        if (!parent) return;
+
+        // Ghost: clones the look, follows the pointer 1:1
+        var ghost = chip.cloneNode(true);
+        ghost.classList.remove('edit');
+        ghost.classList.add('dragging');
+        ghost.style.position = 'fixed';
+        ghost.style.left = rc.left + 'px';
+        ghost.style.top = rc.top + 'px';
+        ghost.style.width = rc.width + 'px';
+        ghost.style.height = rc.height + 'px';
+        ghost.style.margin = '0';
+        ghost.style.zIndex = '2147483000';
+        ghost.style.pointerEvents = 'none';
+        ghost.style.transform = '';
+        ghost.style.transition = 'transform 0.18s cubic-bezier(.2,.8,.2,1), opacity 0.18s';
+        document.body.appendChild(ghost);
+
+        // Placeholder: the slot the chip will fall into
+        var ph = document.createElement('div');
+        ph.className = 'yb-chip yb-ph';
+        ph.style.width = rc.width + 'px';
+        ph.style.height = rc.height + 'px';
+        ph.style.margin = '0';
+        parent.insertBefore(ph, chip);
+
+        // Hide the real chip while the ghost takes over
+        chip.style.display = 'none';
+
+        ybDrag = {
+            chip: chip,
+            ghost: ghost,
+            placeholder: ph,
+            startX: clientX,
+            startY: clientY,
+            grabX: clientX - rc.left,
+            grabY: clientY - rc.top,
+            pointerX: clientX,
+            pointerY: clientY,
+            raf: requestAnimationFrame(ybAutoScrollTick)
+        };
+        draftsStrip.classList.add('drag');
+        setTimeout(function () {
+            if (!ybDrag || ybDrag.ghost !== ghost) return;
+            ghost.style.transform = 'scale(1.06)';
+        }, 0);
+    }
+
+    function ybMoveChipDrag(clientX, clientY) {
+        if (!ybDrag) return;
+        var dx = clientX - ybDrag.startX;
+        var dy = clientY - ybDrag.startY;
+        ybDrag.ghost.style.transform = 'translate(' + dx + 'px,' + dy + 'px) scale(1.06)';
+        ybDrag.pointerX = clientX;
+        ybDrag.pointerY = clientY;
+        ybUpdateDropTarget();
+    }
+
+    function ybEndChipDrag() {
+        if (!ybDrag) return;
+        var d = ybDrag;
+        ybDrag = null;
+        draftsStrip.classList.remove('drag');
+        if (d.raf) cancelAnimationFrame(d.raf);
+
+        var ghostRc = d.ghost.getBoundingClientRect();
+
+        // Put the chip back in the flow where the placeholder is
+        var parent = d.placeholder.parentNode;
+        if (parent) {
+            parent.insertBefore(d.chip, d.placeholder);
+            d.placeholder.remove();
+        }
+        d.chip.style.display = '';
+        d.chip.style.position = '';
+        d.chip.style.left = '';
+        d.chip.style.top = '';
+        d.chip.style.width = '';
+        d.chip.style.height = '';
+        d.chip.style.zIndex = '';
+        d.chip.style.pointerEvents = '';
+        d.chip.style.transform = '';
+        d.chip.style.transition = 'none';
+
+        // Where does the chip sit now?
+        var targetRc = d.chip.getBoundingClientRect();
+        var dx = ghostRc.left - targetRc.left;
+        var dy = ghostRc.top - targetRc.top;
+        var sx = targetRc.width ? ghostRc.width / targetRc.width : 1;
+        var sy = targetRc.height ? ghostRc.height / targetRc.height : 1;
+
+        // Snap it in: start exactly at the ghost position, animate to its natural slot
+        d.chip.style.transformOrigin = 'top left';
+        d.chip.style.transform = 'translate(' + dx + 'px,' + dy + 'px) scale(' + sx + ',' + sy + ')';
+        void d.chip.offsetWidth;
+        d.chip.style.transition = 'transform 0.22s cubic-bezier(.2,.8,.2,1)';
+        d.chip.style.transform = '';
+
+        // The chip takes over visually - the ghost can go
+        if (d.ghost.parentNode) d.ghost.parentNode.removeChild(d.ghost);
+
+        var finalChip = d.chip;
+        setTimeout(function () {
+            finalChip.style.transition = '';
+            finalChip.style.transformOrigin = '';
+            finalChip.style.transform = '';
+            if (!ybDrag) ybCommitChipOrder();
+        }, 240);
+    }
+
+    // Read the DOM order and persist it (saved per user)
     function ybCommitChipOrder() {
         if (!draftsStrip) return;
         var names = [];
         var chips = draftsStrip.querySelectorAll('.yb-chip');
         for (var i = 0; i < chips.length; i++) {
             if (chips[i].classList.contains('edit')) continue;
+            if (chips[i].classList.contains('yb-ph')) continue;
             if (chips[i].dataset && chips[i].dataset.name) names.push(chips[i].dataset.name);
         }
         if (!names.length) return;
@@ -1022,7 +1211,10 @@ const html = `<!DOCTYPE html>
         });
         ybDrafts.forEach(function(d){ if (map[d.name]) next.push(d); });
         ybDrafts = next;
+        // keep the strip where the user dropped the chip (no jump back to the active chip)
+        var keepScroll = draftsStrip.scrollLeft;
         ybRenderStrip();
+        if (draftsStrip) draftsStrip.scrollLeft = keepScroll;
         ybRenderAll();
         ybMsg('Order saved');
         ybSaveOrder();
@@ -1317,9 +1509,32 @@ const html = `<!DOCTYPE html>
     const DRAG_THRESHOLD = 3;
     const SNAP_DISTANCE = 60;
 
-    // Default position (bottom-right with padding)
-    const defaultX = window.parent.innerWidth - ICON_SIZE - PADDING;
-    const defaultY = window.parent.innerHeight - ICON_SIZE - PADDING;
+    // Effective sizes: each size fits the viewport on its own, so ICON_SIZE and
+    // BOX_WIDTH / BOX_HEIGHT can be changed independently without breaking the
+    // other one. The opened box never exceeds the viewport, and the icon never
+    // grows past the viewport minus the padding on either axis.
+    function ybViewport() {
+        return {
+            w: window.parent.innerWidth || window.innerWidth,
+            h: window.parent.innerHeight || window.innerHeight
+        };
+    }
+    function ybEffIcon() {
+        var vp = ybViewport();
+        return Math.max(24, Math.min(ICON_SIZE, vp.w - 2 * PADDING, vp.h - 2 * PADDING));
+    }
+    function ybEffBox() {
+        var vp = ybViewport();
+        return {
+            w: Math.max(180, Math.min(BOX_WIDTH, vp.w - 2 * PADDING)),
+            h: Math.max(200, Math.min(BOX_HEIGHT, vp.h - 2 * PADDING))
+        };
+    }
+    function ybDefaultPos() {
+        var vp = ybViewport();
+        var icon = ybEffIcon();
+        return { x: vp.w - icon - PADDING, y: vp.h - icon - PADDING };
+    }
 
     // ---------- State ----------
     let isOpen = false;
@@ -1329,10 +1544,11 @@ const html = `<!DOCTYPE html>
     let hasMoved = false;
 
     // Current absolute position and size of the widget (and the iframe)
-    let currentAbsLeft = defaultX;
-    let currentAbsTop  = defaultY;
-    let currentWidth = ICON_SIZE;
-    let currentHeight = ICON_SIZE;
+    let ybStartPos  = ybDefaultPos();
+    let currentAbsLeft = ybStartPos.x;
+    let currentAbsTop  = ybStartPos.y;
+    let currentWidth = ybEffIcon();
+    let currentHeight = ybEffIcon();
 
     // ---------- Communicate with parent ----------
     function sendPosition() {
@@ -1347,8 +1563,9 @@ const html = `<!DOCTYPE html>
 
     // ---------- Clamp position so the widget stays inside the parent viewport ----------
     function clampPosition(left, top, width, height) {
-        const maxLeft = window.parent.innerWidth - width;
-        const maxTop  = window.parent.innerHeight - height;
+        const vp = ybViewport();
+        const maxLeft = vp.w - width;
+        const maxTop  = vp.h - height;
         left = Math.max(0, Math.min(left, maxLeft));
         top  = Math.max(0, Math.min(top, maxTop));
         return { left, top };
@@ -1356,31 +1573,35 @@ const html = `<!DOCTYPE html>
 
     // ---------- Magnetic snap ----------
     function snapToDefault() {
-        currentAbsLeft = defaultX;
-        currentAbsTop  = defaultY;
+        const d = ybDefaultPos();
+        currentAbsLeft = d.x;
+        currentAbsTop  = d.y;
     }
 
     function isNearDefault(left, top) {
-        return Math.abs(left - defaultX) < SNAP_DISTANCE &&
-               Math.abs(top - defaultY)  < SNAP_DISTANCE;
+        const d = ybDefaultPos();
+        return Math.abs(left - d.x) < SNAP_DISTANCE &&
+               Math.abs(top - d.y)  < SNAP_DISTANCE;
     }
 
     // ---------- Open / Close ----------
     function openChat() {
         if (isOpen) return;
 
+        const box = ybEffBox();
+        const icon = ybEffIcon();
         // The icon's bottom-right becomes the box's bottom-right
-        let newLeft = currentAbsLeft - (BOX_WIDTH - ICON_SIZE);
-        let newTop  = currentAbsTop  - (BOX_HEIGHT - ICON_SIZE);
+        let newLeft = currentAbsLeft - (box.w - icon);
+        let newTop  = currentAbsTop  - (box.h - icon);
 
-        const clamped = clampPosition(newLeft, newTop, BOX_WIDTH, BOX_HEIGHT);
+        const clamped = clampPosition(newLeft, newTop, box.w, box.h);
         newLeft = clamped.left;
         newTop  = clamped.top;
 
         currentAbsLeft = newLeft;
         currentAbsTop  = newTop;
-        currentWidth   = BOX_WIDTH;
-        currentHeight  = BOX_HEIGHT;
+        currentWidth   = box.w;
+        currentHeight  = box.h;
         isOpen = true;
 
         // Show box, hide icon
@@ -1394,24 +1615,27 @@ const html = `<!DOCTYPE html>
     function closeChat() {
         if (!isOpen) return;
 
+        const box = ybEffBox();
+        const icon = ybEffIcon();
         // The box's bottom-right becomes the icon's bottom-right
-        let newLeft = currentAbsLeft + (BOX_WIDTH - ICON_SIZE);
-        let newTop  = currentAbsTop  + (BOX_HEIGHT - ICON_SIZE);
+        let newLeft = currentAbsLeft + (box.w - icon);
+        let newTop  = currentAbsTop  + (box.h - icon);
 
-        const clamped = clampPosition(newLeft, newTop, ICON_SIZE, ICON_SIZE);
+        const clamped = clampPosition(newLeft, newTop, icon, icon);
         newLeft = clamped.left;
         newTop  = clamped.top;
 
         // Magnetic snap to default position
         if (isNearDefault(newLeft, newTop)) {
-            newLeft = defaultX;
-            newTop  = defaultY;
+            const d = ybDefaultPos();
+            newLeft = d.x;
+            newTop  = d.y;
         }
 
         currentAbsLeft = newLeft;
         currentAbsTop  = newTop;
-        currentWidth   = ICON_SIZE;
-        currentHeight  = ICON_SIZE;
+        currentWidth   = icon;
+        currentHeight  = icon;
         isOpen = false;
 
         chatIcon.style.display = 'flex';
@@ -1606,14 +1830,20 @@ const html = `<!DOCTYPE html>
     // Initial position broadcast
     sendPosition();
 
-    // When parent window resizes, we may need to re-clamp.
+    // When parent window resizes, re-fit both sizes and re-clamp the position.
     window.addEventListener('resize', () => {
-        const clamped = clampPosition(currentAbsLeft, currentAbsTop, currentWidth, currentHeight);
-        if (clamped.left !== currentAbsLeft || clamped.top !== currentAbsTop) {
-            currentAbsLeft = clamped.left;
-            currentAbsTop  = clamped.top;
-            sendPosition();
+        if (isOpen) {
+            const box = ybEffBox();
+            currentWidth = box.w;
+            currentHeight = box.h;
+        } else {
+            currentWidth = ybEffIcon();
+            currentHeight = ybEffIcon();
         }
+        const clamped = clampPosition(currentAbsLeft, currentAbsTop, currentWidth, currentHeight);
+        currentAbsLeft = clamped.left;
+        currentAbsTop  = clamped.top;
+        sendPosition();
     });
 
 })();
