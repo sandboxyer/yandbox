@@ -1992,7 +1992,7 @@ const html = `<!DOCTYPE html>
 
         // If no movement, treat as click → toggle open/close
         if (!hasMoved) {
-            isOpen ? closeChat() : openChat();
+            if (!isOpen) openChat();
             return;
         }
 
@@ -2008,6 +2008,11 @@ const html = `<!DOCTYPE html>
     // Also allow dragging the chat box header when open
     document.getElementById('chat-box-header').addEventListener('mousedown', onDragStart);
     document.getElementById('chat-box-header').addEventListener('touchstart', onDragStart, { passive: false });
+    // Double click on the blue header area closes the widget (single click does nothing)
+    document.getElementById('chat-box-header').addEventListener('dblclick', (e) => {
+        if (e.target.closest('input, textarea, select, option, button, #close-icon, #yb-actions, .yb-pop')) return;
+        closeChat();
+    });
 
     // ---------- Close button ----------
     closeIcon.addEventListener('click', (e) => {
