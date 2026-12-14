@@ -2607,6 +2607,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
     // Record the cost in the draft that produced the generation
     _recordGenerationCost(dir, entry, cost) {
         if (!entry) return;
+        if (!entry.at) entry.at = Date.now();
         if (dir === process.cwd()) {
             this.sessionCost += cost;
             this.totalCost += cost;
@@ -4370,6 +4371,114 @@ function dbUserDetailBody(w) {
     return L.slice(0, maxBody);
 }
 
+// ---------- Overview tab: global YandBox metrics (all instances, all users) ----------
+const OV = { samples: [], lastSample: 0, costAt: 0, cost: null };
+
+// Active sessions history (one sample every 15s, the last 60 minutes are kept)
+function ovSample() {
+    const now = Date.now();
+    if (now - OV.lastSample < 15000) return;
+    OV.lastSample = now;
+    const u = dbUsers();
+    if (!u.ok) return;
+    OV.samples.push({ t: now, v: u.active });
+    const cutoff = now - 3600000;
+    while (OV.samples.length && OV.samples[0].t < cutoff) OV.samples.shift();
+}
+
+function ovSessionLine(cols) {
+    const now = Date.now();
+    const step = 3600000 / cols;
+    const vals = Array(cols).fill(null);
+    OV.samples.forEach(s => {
+        const i = cols - 1 - Math.floor((now - s.t) / step);
+        if (i >= 0 && i < cols) vals[i] = Math.max(vals[i] === null ? 0 : vals[i], s.v);
+    });
+    const max = Math.max(1, ...vals.map(v => v || 0));
+    const chars = '▁▂▃▄▅▆▇█';
+    return vals.map(v => v === null
+        ? dbG('·')
+        : '\x1b[34m' + chars[Math.min(7, Math.floor(v / max * 7.999))] + '\x1b[0m').join('');
+}
+
+// Cost of the last 10 / 60 minutes over every instance (cached 3s)
+function ovCosts() {
+    const now = Date.now();
+    if (OV.cost && now - OV.costAt < 3000) return OV.cost;
+    const y = APP.yandbox;
+    const all = [];
+    const names = listInstances();
+    if (APP.name && !names.includes(APP.name)) names.push(APP.name);
+    names.forEach(name => {
+        let reqs = [];
+        if (name === APP.name && y) reqs = y.requests;
+        else {
+            try {
+                reqs = JSON.parse(readFileSync(path.join(instanceDir(name), 'yandbox-config.json'), 'utf8')).requests || [];
+            } catch (err) {}
+        }
+        reqs.forEach(r => { if (r && r.at) all.push(r); });
+    });
+    const within = ms => all.filter(r => now - r.at <= ms);
+    const sum = list => list.reduce((a, r) => a + (r.cost || 0), 0);
+    const buckets = Array(12).fill(0);
+    all.forEach(r => {
+        const i = 11 - Math.floor((now - r.at) / 300000);
+        if (i >= 0 && i < 12) buckets[i] += r.cost || 0;
+    });
+    const r10 = within(600000);
+    const r60 = within(3600000);
+    OV.cost = { m10: sum(r10), m60: sum(r60), n10: r10.length, n60: r60.length, buckets };
+    OV.costAt = now;
+    return OV.cost;
+}
+
+function ovBody(w, maxBody) {
+    const y = APP.yandbox;
+    const inner = w - 3;
+    const lab = s => dbG(s.padEnd(11));
+    const sep = dbG('─'.repeat(inner));
+    const now = Date.now();
+    const u = dbUsers();
+    const insts = dbInstances();
+    const allCost = insts.reduce((a, i) => a + (i.cost || 0), 0);
+    const c = ovCosts();
+    const L = [];
+
+    if (y) {
+        const gen = y.generations ? y.generations.size : 0;
+        L.push(lab('SERVER') + '\x1b[32m● online\x1b[0m  \x1b[34mhttp://localhost:' + y.port + '\x1b[0m');
+        L.push(lab('ACTIVITY') + (gen ? '\x1b[33m' + gen + ' generating\x1b[0m' : dbG('idle')) +
+            dbG('   drafts ') + insts.length + dbG('   browsers ') + y.sseClients.size);
+    } else {
+        L.push(lab('SERVER') + '\x1b[33mNo instance open - press i to open or create one\x1b[0m');
+    }
+    L.push(sep);
+    L.push(lab('COST') + '\x1b[31m' + dbMoney(allCost) + '\x1b[0m' + dbG(' total (all ' + insts.length + ' drafts)'));
+    L.push(lab('LAST 10 MIN') + '\x1b[31m' + dbMoney(c.m10) + '\x1b[0m' + dbG('   ' + c.n10 + ' requests'));
+    L.push(lab('LAST 60 MIN') + '\x1b[31m' + dbMoney(c.m60) + '\x1b[0m' + dbG('   ' + c.n60 + ' requests'));
+    L.push(lab('COST TREND') + '\x1b[34m' + dbSpark(c.buckets, 12) + '\x1b[0m' + dbG('  last 60 min, 5 min per bar'));
+    L.push(sep);
+    if (!u.ok) {
+        L.push(lab('USERS') + '\x1b[31m' + clip(u.error, 50) + '\x1b[0m');
+    } else {
+        const newIn = ms => u.users.filter(x => now - Date.parse(x.createdAt) <= ms).length;
+        L.push(lab('USERS') + '\x1b[1m' + u.users.length + '\x1b[0m' + dbG(' total    ') + u.newToday + dbG(' new today'));
+        L.push(lab('NEW USERS') + '\x1b[32m' + newIn(600000) + '\x1b[0m' + dbG(' in last 10 min    ') +
+            '\x1b[32m' + newIn(3600000) + '\x1b[0m' + dbG(' in last 60 min'));
+        const latest = u.users[0];
+        L.push(lab('LATEST') + (latest ? clip(latest.email, 36) + ' ' + dbG(dbDate(latest.createdAt)) : '-'));
+        L.push(sep);
+        const vals = OV.samples.map(s => s.v);
+        const peak = vals.length ? Math.max(...vals) : u.active;
+        const low = vals.length ? Math.min(...vals) : u.active;
+        L.push(lab('SESSIONS') + '\x1b[32m' + u.active + '\x1b[0m' + dbG(' active now   peak ') + peak + dbG('   min ') + low + dbG('   (last 60 min)'));
+        L.push(lab('GRAPH') + ovSessionLine(Math.max(20, Math.min(60, w - 16))));
+        L.push(lab('') + dbG('-60 min' + ' '.repeat(Math.max(1, Math.min(60, w - 16) - 12)) + 'now'));
+    }
+    return L.slice(0, maxBody);
+}
+
 function dbBody(tab, w) {
     const y = APP.yandbox;
     const inner = w - 3;
@@ -4380,6 +4489,8 @@ function dbBody(tab, w) {
     const L = [];
 
     if (tab === 5) return dbmBody(w);
+
+    if (tab === 0) return ovBody(w, maxBody);
 
     if (tab === 0) {
         const u = dbUsers();
@@ -4527,6 +4638,7 @@ function dbFooter(tab) {
 }
 
 function dbDraw() {
+    ovSample();
     const w = dbW();
     const tab = DB_STATE.tab || 0;
     const cy = s => '\x1b[36m' + s + '\x1b[0m';
