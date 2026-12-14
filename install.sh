@@ -113,6 +113,7 @@ show_help() {
     echo "  --node           Auto-install Node.js if missing"
     echo "  --force          Force update without asking"
     echo "  --remove         Remove existing installation"
+    echo "  -ru, --reinstall Force reinstall (remove all and install again)"
     echo "  --caller-dir     Run from the caller's directory (default: install directory)"
     echo ""
     echo "Commands created:"
@@ -125,6 +126,7 @@ show_help() {
 # Parse arguments
 FORCE_UPDATE=false
 FORCE_REMOVE=false
+FORCE_REINSTALL=false
 USE_CALLER_DIR=false
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -136,6 +138,7 @@ while [ $# -gt 0 ]; do
         --message) BUILD_MESSAGE_MODE=true ;;
         --force|-f) FORCE_UPDATE=true ;;
         --remove|-r) FORCE_REMOVE=true ;;
+        -ru|--reinstall) FORCE_REINSTALL=true ;;
         --caller-dir|--cwd-caller) USE_CALLER_DIR=true ;;
         *) ;;
     esac
@@ -145,7 +148,12 @@ done
 
 # Check if already installed
 if [ -d "$INSTALL_DIR" ]; then
-    if [ "$FORCE_REMOVE" = true ]; then
+    if [ "$FORCE_REINSTALL" = true ]; then
+        echo "Force reinstalling (removing all)..."
+        remove_links
+        rm -rf "$INSTALL_DIR"
+        echo "Removed. Proceeding with fresh install..."
+    elif [ "$FORCE_REMOVE" = true ]; then
         echo "Removing existing installation..."
         remove_links
         rm -rf "$INSTALL_DIR"
