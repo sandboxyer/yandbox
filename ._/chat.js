@@ -95,9 +95,21 @@ const html = `<!DOCTYPE html>
     }
     #chat-title-wrap {
         display: flex;
-        flex-direction: column;
+        flex-direction: row;
+        align-items: center;
+        gap: 10px;
         min-width: 0;
         line-height: 1.2;
+    }
+    /* Empty company logo slot (profile photo of the company, not editable for now) */
+    #yb-logo {
+        width: 30px;
+        height: 30px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: rgba(255,255,255,.16);
+        border: 1.5px dashed rgba(255,255,255,.5);
+        pointer-events: none;
     }
     #chat-title {
         font-size: 14px;
@@ -111,51 +123,97 @@ const html = `<!DOCTYPE html>
         letter-spacing: .2px;
     }
 
-    /* ---------- Header: company name on top, project selector below ---------- */
-    #yb-project-row {
+    /* ---------- Project row: full-width soft pills between header and drafts ---------- */
+    #yb-project-bar {
         display: flex;
         align-items: center;
-        min-width: 0;
-        max-width: 168px;
-        margin-top: 3px;
+        gap: 8px;
+        height: 46px;
+        padding: 0 12px 0 4px;
+        background: #ffffff;
+        border-bottom: 1px solid #eef2f9;
+        flex-shrink: 0;
     }
-    #yb-project-select, #yb-new-project-name {
-        appearance: none;
-        -webkit-appearance: none;
-        -moz-appearance: none;
-        width: 100%;
+    #yb-projects {
+        flex: 1;
         min-width: 0;
-        height: 21px;
-        background-color: rgba(255,255,255,.18);
-        background-repeat: no-repeat;
-        background-position: right 5px center;
-        background-size: 8px 8px;
-        color: #ffffff;
-        border: 1px solid rgba(255,255,255,.34);
-        border-radius: 6px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 0 10px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+        scroll-behavior: smooth;
+        -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 10px, #000 calc(100% - 12px), transparent 100%);
+        mask-image: linear-gradient(90deg, transparent 0, #000 10px, #000 calc(100% - 12px), transparent 100%);
+    }
+    #yb-projects::-webkit-scrollbar { display: none; }
+    .yb-proj {
+        flex-shrink: 0;
+        height: 28px;
+        max-width: 160px;
+        padding: 0 14px;
+        border: none;
+        border-radius: 999px;
+        background: transparent;
+        color: #64748b;
         font-family: inherit;
-        font-size: 10.5px;
+        font-size: 12.5px;
         font-weight: 500;
-        letter-spacing: .2px;
-        padding: 0 18px 0 7px;
-        outline: none;
-        cursor: pointer;
+        letter-spacing: .1px;
+        white-space: nowrap;
+        overflow: hidden;
         text-overflow: ellipsis;
-        transition: background-color .15s;
+        cursor: pointer;
+        outline: none;
+        transition: background .2s ease, color .2s ease, box-shadow .2s ease, transform .15s ease;
     }
-    #yb-project-select {
-        background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>");
+    .yb-proj:hover { background: #f1f5fb; color: #1e293b; }
+    .yb-proj:active { transform: scale(.96); }
+    .yb-proj.active {
+        background: #eaf0ff;
+        color: #2f4fe0;
+        font-weight: 600;
+        box-shadow: inset 0 0 0 1px #d3deff;
     }
-    #yb-project-select:hover { background-color: rgba(255,255,255,.28); }
-    #yb-project-select:focus { border-color: #ffffff; }
-    #yb-project-select option { color: #1e293b; background: #ffffff; }
+    .yb-proj-empty { flex-shrink: 0; font-size: 12px; color: #94a3b8; padding: 0 4px; white-space: nowrap; }
     #yb-new-project-name {
-        background-image: none;
-        cursor: text;
+        flex-shrink: 0;
+        width: 130px;
+        height: 28px;
+        border: none;
+        border-radius: 999px;
+        padding: 0 12px;
+        font-family: inherit;
+        font-size: 12.5px;
+        color: #1e293b;
+        background: #f6f8fc;
+        outline: none;
+        box-shadow: inset 0 0 0 1.5px #5b7cff;
         user-select: text;
         -webkit-user-select: text;
     }
-    #yb-new-project-name::placeholder { color: rgba(255,255,255,.72); }
+    #yb-new-project-name::placeholder { color: #94a3b8; }
+    #yb-proj-add {
+        width: 28px;
+        height: 28px;
+        border: none;
+        border-radius: 50%;
+        background: #f1f5fb;
+        color: #64748b;
+        font-size: 17px;
+        line-height: 1;
+        padding: 0;
+        flex-shrink: 0;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: background .2s ease, color .2s ease, transform .15s ease;
+    }
+    #yb-proj-add:hover { background: #eaf0ff; color: #2f4fe0; }
+    #yb-proj-add:active { transform: scale(.92); }
 
     #close-icon {
         position: relative;
@@ -366,7 +424,7 @@ const html = `<!DOCTYPE html>
 
     #yb-drafts-panel {
         position: absolute;
-        top: 52px;
+        top: 98px;
         left: 0;
         right: 0;
         bottom: 0;
@@ -649,14 +707,14 @@ const html = `<!DOCTYPE html>
     <div id="chat-box">
         <div id="chat-box-header">
             <div id="chat-title-wrap">
+                <div id="yb-logo" aria-hidden="true"></div>
                 <span id="chat-title">YandBox</span>
-                <div id="yb-project-row">
-                    <select id="yb-project-select" title="Select project">
-                        <option value="">Loading…</option>
-                    </select>
-                </div>
             </div>
             <div id="close-icon" title="Close"></div>
+        </div>
+        <div id="yb-project-bar">
+            <div id="yb-projects"></div>
+            <button id="yb-proj-add" type="button" title="New project">+</button>
         </div>
         <div id="yb-drafts-bar">
             <div id="yb-strip"></div>
@@ -1045,39 +1103,42 @@ const html = `<!DOCTYPE html>
     }
 
     function ybRenderProjectSelect() {
-        var sel = document.getElementById('yb-project-select');
-        if (!sel) return;
+        var strip = document.getElementById('yb-projects');
+        if (!strip) return;
         // the selected project must exist: otherwise fall back to the first one
         if (!ybProjects.some(function(p){ return p.id === ybProjectId; })) {
             ybProjectId = ybProjects.length ? ybProjects[0].id : '';
         }
-        while (sel.firstChild) sel.removeChild(sel.firstChild);
+        // keep the inline "new project" input if it is open, rebuild only the pills
+        var pending = strip.querySelector('#yb-new-project-name');
+        var olds = strip.querySelectorAll('.yb-proj, .yb-proj-empty');
+        for (var i = 0; i < olds.length; i++) strip.removeChild(olds[i]);
         if (!ybProjects.length) {
-            var none = document.createElement('option');
-            none.value = '';
-            none.textContent = 'No projects';
-            sel.appendChild(none);
+            var none = document.createElement('span');
+            none.className = 'yb-proj-empty';
+            none.textContent = 'No projects yet';
+            strip.insertBefore(none, pending || null);
         } else {
             ybProjects.forEach(function(p){
-                var opt = document.createElement('option');
-                opt.value = p.id;
-                opt.textContent = p.name;
-                sel.appendChild(opt);
+                var b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'yb-proj' + (p.id === ybProjectId ? ' active' : '');
+                b.dataset.id = p.id;
+                b.textContent = p.name;
+                b.title = p.name;
+                b.addEventListener('click', function(){ ybProjectChange(p.id); });
+                strip.insertBefore(b, pending || null);
             });
+            var act = strip.querySelector('.yb-proj.active');
+            if (act) strip.scrollLeft = act.offsetLeft - (strip.clientWidth / 2) + (act.offsetWidth / 2);
         }
-        var add = document.createElement('option');
-        add.value = '__new__';
-        add.textContent = '+ New project…';
-        sel.appendChild(add);
-        sel.value = ybProjectId || '';
     }
 
     // Inline project name editor, shown in place of the selector
     function ybNewProjectInline() {
-        var row = document.getElementById('yb-project-row');
-        var sel = document.getElementById('yb-project-select');
-        if (!row) return;
-        var old = row.querySelector('#yb-new-project-name');
+        var strip = document.getElementById('yb-projects');
+        if (!strip) return;
+        var old = strip.querySelector('#yb-new-project-name');
         if (old) { old.focus(); return; }
         var inp = document.createElement('input');
         inp.type = 'text';
@@ -1086,8 +1147,8 @@ const html = `<!DOCTYPE html>
         inp.maxLength = 80;
         inp.spellcheck = false;
         inp.setAttribute('autocomplete', 'off');
-        if (sel) sel.style.display = 'none';
-        row.appendChild(inp);
+        strip.appendChild(inp);
+        strip.scrollLeft = strip.scrollWidth;
         inp.focus();
         var done = false;
         function finish(save) {
@@ -1095,9 +1156,7 @@ const html = `<!DOCTYPE html>
             done = true;
             var v = ybClean(inp.value);
             if (inp.parentNode) inp.parentNode.removeChild(inp);
-            if (sel) sel.style.display = '';
             if (save && v) ybCreateProject(v);
-            else if (sel) sel.value = ybProjectId || '';
         }
         inp.addEventListener('keydown', function(e){
             if (e.key === 'Enter') { e.preventDefault(); finish(true); }
@@ -1125,16 +1184,10 @@ const html = `<!DOCTYPE html>
     }
 
     // Project selector: pick a project (its drafts go below) or create a new one
-    function ybProjectChange(e) {
-        var sel = e.target;
-        var v = sel.value;
-        if (v === '__new__') {
-            sel.value = ybProjectId || '';
-            ybNewProjectInline();
-            return;
-        }
+    function ybProjectChange(v) {
         if (!v || v === ybProjectId) return;
         ybProjectId = v;
+        ybRenderProjectSelect();
         ybLoadDrafts(v).then(function(){
             if (!ybDrafts.length) {
                 ybMsg('No drafts in this project yet - press + to create one');
@@ -1595,7 +1648,17 @@ const html = `<!DOCTYPE html>
 
     // Buttons
     if (draftsAdd) draftsAdd.addEventListener('click', ybStartCreate);
-    ybOn('yb-project-select', 'change', ybProjectChange);
+    ybOn('yb-proj-add', 'click', ybNewProjectInline);
+    (function(){
+        var projStrip = document.getElementById('yb-projects');
+        if (!projStrip) return;
+        projStrip.addEventListener('wheel', function(e){
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                projStrip.scrollLeft += e.deltaY;
+                e.preventDefault();
+            }
+        }, { passive: false });
+    })();
     if (draftsCfg) draftsCfg.addEventListener('click', function(){
         if (draftsPanel && draftsPanel.classList.contains('open')) ybHideDrafts();
         else ybShowDrafts('cfg');
