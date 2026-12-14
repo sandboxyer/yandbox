@@ -13,6 +13,20 @@ import { mkdirSync, openSync, closeSync, statSync, readdirSync, rmSync } from 'f
 import { renameSync } from 'fs';
 import crypto from 'crypto';
 import { fsyncSync, copyFileSync } from 'fs';
+import { AsyncLocalStorage } from 'async_hooks';
+
+// Per-generation async context: the shared fetch wrapper attaches the AbortSignal
+// of the generation that issued the call, so several generations can run at the
+// same time in different drafts without stepping on each other.
+const GEN_CONTEXT = new AsyncLocalStorage();
+const NATIVE_FETCH = globalThis.fetch;
+globalThis.fetch = (url, options) => {
+    const ctx = GEN_CONTEXT.getStore();
+    if (ctx && ctx.signal) {
+        options = Object.assign({}, options || {}, { signal: ctx.signal });
+    }
+    return NATIVE_FETCH(url, options);
+};
 
 // ============ GLOBAL CONFIG, INSTANCES AND LOCKS ============
 // Keys / configurations are GLOBAL (one file shared by every instance).
@@ -1324,6 +1338,18 @@ function injectAuthLayer(html, user) {
 }
 
 class YandBox {
+
+    // Generation of the draft currently displayed. A draft that keeps generating
+    // in the background stays in this.generations under its own directory.
+    get currentGeneration() {
+        return this.generations.get(process.cwd()) || null;
+    }
+
+    // Keeps `this.currentGeneration = ...` / `= null` working for the current draft
+    set currentGeneration(gen) {
+        if (gen) this.generations.set(process.cwd(), gen);
+        else this.generations.delete(process.cwd());
+    }
     
     constructor(config = {}) {
         this.port = config.port || 3000;
@@ -1359,7 +1385,7 @@ class YandBox {
         this.sessionCost = 0;
         this.requests = saved.requests || [];
         this.versions = [];
-        this.currentGeneration = null;
+        this.generations = new Map();
         this._originalFetch = null;
         
         // Chat history - load last 6 messages
@@ -1524,24 +1550,39 @@ class YandBox {
         return this._truncateText(summary, maxTokens);
     }
 
-    addToChatHistory(userMessage, oldHtml, newHtml) {
+    addToChatHistory(userMessage, oldHtml, newHtml, dir) {
+        const targetDir = dir || process.cwd();
+        const histPath = path.join(targetDir, 'yandbox-chat-history.json');
         const maxTokensPerDiff = 200;
         const isFirst = this._isFirstGeneration(oldHtml);
         const diffSummary = this._generateDiffSummary(oldHtml, newHtml, maxTokensPerDiff);
-        
-        this.chatHistory.push({
+        const active = targetDir === process.cwd();
+
+        let history;
+        if (active) {
+            history = this.chatHistory;
+        } else {
+            try {
+                history = existsSync(histPath) ? JSON.parse(readFileSync(histPath, 'utf8')) : [];
+            } catch (err) {
+                history = [];
+            }
+        }
+
+        history.push({
             timestamp: new Date().toISOString(),
             user: userMessage,
             diff: diffSummary,
             isFirstGeneration: isFirst
         });
-        
+
         // Keep only last 6
-        if (this.chatHistory.length > 6) {
-            this.chatHistory = this.chatHistory.slice(-6);
+        if (history.length > 6) {
+            history = history.slice(-6);
         }
-        
-        this.saveChatHistory();
+
+        writeFileSync(histPath, JSON.stringify(history, null, 2));
+        if (active) this.chatHistory = history;
     }
 
     _getChatHistoryContext() {
@@ -1895,7 +1936,15 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
         // open browser tabs follow the switch
         try {
-            this.broadcastSSE({ type: 'update-html', html: readFileSync('./main.html', 'utf8') });
+            const gen = this.generations.get(dir);
+            if (gen) {
+                // this draft is still generating in the background: restore its loading view
+                const p = (gen.progressState && gen.progressState.lastPercent) || 0;
+                this.broadcastSSE({ type: 'update-html', html: this.getLoadingTemplate(p) });
+                this.broadcastSSE({ type: 'progress', percent: p, title: `Generating... ${p}% - YandBox` });
+            } else {
+                this.broadcastSSE({ type: 'update-html', html: readFileSync('./main.html', 'utf8') });
+            }
         } catch (err) {}
     }
 
@@ -2216,7 +2265,6 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             if (pathname === '/api/drafts/create' && req.method === 'POST') {
                 readJsonBody(req, async (err, b) => {
                     if (err) return sendJson(res, 400, { error: err.message });
-                    if (APP.yandbox && APP.yandbox.currentGeneration) return sendJson(res, 409, { error: 'A generation is in progress' });
                     try {
                         const name = String((b && b.name) || '').trim();
                         if (!name) return sendJson(res, 400, { error: 'Draft name required' });
@@ -2271,7 +2319,6 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             if (pathname === '/api/drafts/switch' && req.method === 'POST') {
                 readJsonBody(req, async (err, b) => {
                     if (err) return sendJson(res, 400, { error: err.message });
-                    if (APP.yandbox && APP.yandbox.currentGeneration) return sendJson(res, 409, { error: 'A generation is in progress' });
                     try {
                         const name = String((b && b.name) || '').trim();
                         if (!name) return sendJson(res, 400, { error: 'Draft name required' });
@@ -2302,7 +2349,6 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             if (pathname === '/api/drafts/delete' && req.method === 'POST') {
                 readJsonBody(req, (err, b) => {
                     if (err) return sendJson(res, 400, { error: err.message });
-                    if (APP.yandbox && APP.yandbox.currentGeneration) return sendJson(res, 409, { error: 'A generation is in progress' });
                     try {
                         const r = deleteDraft(String((b && b.name) || '').trim());
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
@@ -2525,6 +2571,60 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         };
     }
 
+    // Only the draft currently displayed in the browser receives SSE events
+    _sendDraftEvent(dir, data) {
+        if (dir !== process.cwd()) return;
+        this.broadcastSSE(data);
+    }
+
+    _safeResWrite(res, text) {
+        try {
+            if (res && !res.writableEnded && !res.destroyed) res.write(text);
+        } catch (err) {}
+    }
+
+    // Append a version into the directory of the draft that generated it
+    _appendVersion(dir, entry) {
+        const targetDir = dir || process.cwd();
+        const vPath = path.join(targetDir, 'yandbox-versions.json');
+        const active = targetDir === process.cwd();
+        let versions;
+        if (active) {
+            versions = this.versions;
+        } else {
+            try {
+                versions = existsSync(vPath) ? JSON.parse(readFileSync(vPath, 'utf8')) : [];
+            } catch (err) {
+                versions = [];
+            }
+        }
+        versions.push(entry);
+        if (versions.length > 10) versions = versions.slice(-10);
+        writeFileSync(vPath, JSON.stringify(versions, null, 2));
+        if (active) this.versions = versions;
+    }
+
+    // Record the cost in the draft that produced the generation
+    _recordGenerationCost(dir, entry, cost) {
+        if (!entry) return;
+        if (dir === process.cwd()) {
+            this.sessionCost += cost;
+            this.totalCost += cost;
+            this.requests.push(entry);
+            this.saveConfig();
+            return;
+        }
+        try {
+            const cfgPath = path.join(dir, 'yandbox-config.json');
+            const logPath = path.join(dir, 'yandbox-log.json');
+            const data = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, 'utf8')) : {};
+            data.totalCost = (data.totalCost || 0) + (cost || 0);
+            data.requests = (data.requests || []).concat([entry]).slice(-50);
+            writeFileSync(cfgPath, JSON.stringify(data, null, 2));
+            writeFileSync(logPath, JSON.stringify({ totalCost: data.totalCost, requests: data.requests.slice(-100) }, null, 2));
+        } catch (err) {}
+    }
+
     getLoadingTemplate(progressPercent = 0) {
         return `<!DOCTYPE html>
 <html>
@@ -2728,9 +2828,18 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
     }
 
     async startGeneration(message, chatRes) {
+        // Capture everything this generation needs: switching drafts changes the
+        // process directory and the "current" values while it is still running.
+        const dir = process.cwd();
+        const provider = this.provider;
+        const model = this.model;
+        const AI = this.AI;
+        const pageRefiner = this.pageRefiner;
+        const chatHistoryContext = this._getChatHistoryContext();
+
         let currentHtml;
         try {
-            currentHtml = readFileSync('./main.html', 'utf8');
+            currentHtml = readFileSync(path.join(dir, 'main.html'), 'utf8');
         } catch (err) {
             currentHtml = '<html><body></body></html>';
         }
@@ -2738,12 +2847,15 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         const estimatedOutputLength = Math.max(currentHtml.length * 1.5, 800);
 
         const abortController = new AbortController();
-        this.currentGeneration = {
+        const gen = {
+            dir,
             abortController,
             backupHtml: currentHtml,
             chatRes,
-            message
+            message,
+            progressState: { lastPercent: 0, lastUpdateTime: 0, isActive: true }
         };
+        this.generations.set(dir, gen);
 
         this._resetProgress();
         this._progressState.isActive = true;
@@ -2753,13 +2865,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         
         this._sendProgress(0, true);
 
-        const originalFetch = globalThis.fetch;
-        this._originalFetch = originalFetch;
-        globalThis.fetch = (url, options) => {
-            options = options || {};
-            options.signal = abortController.signal;
-            return originalFetch(url, options);
-        };
+        // The AbortSignal follows the generation through GEN_CONTEXT (AsyncLocalStorage)
 
         try {
             const modeConstraints = this._getGenerationModeConstraints();
@@ -2769,8 +2875,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 domains: this.allowedDomains 
             });
             
-            // Get chat history context
-            const chatHistoryContext = this._getChatHistoryContext();
+            // chat history context was captured when the generation started
             
             const systemPrompt = `You are an expert web developer. The user wants to modify the HTML page. Provide the complete new HTML code.
 
@@ -2848,18 +2953,19 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                             tokenCount
                         );
                         
-                        this._sendProgress(percent);
+                        gen.progressState.lastPercent = percent;
+                        if (dir === process.cwd()) this._sendProgress(percent);
                     }
                 }
             };
 
-            if (this.provider === 'deepseek') {
+            if (provider === 'deepseek') {
                 chatConfig.deepseek = true;
-            } else if (this.provider === 'deepinfra') {
+            } else if (provider === 'deepinfra') {
                 chatConfig.deepinfra = true;
             }
 
-            const result = await this.AI.Chat(messages, chatConfig);
+            const result = await GEN_CONTEXT.run({ signal: abortController.signal }, () => AI.Chat(messages, chatConfig));
 
             if (!generatedBuffer && result) {
                 if (result.full_text) {
@@ -2871,8 +2977,8 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                 }
             }
 
-            this._sendProgress(100, true);
-            this.broadcastSSE({ 
+            if (dir === process.cwd()) this._sendProgress(100, true);
+            this._sendDraftEvent(dir, { 
                 type: 'progress', 
                 percent: 100,
                 title: '✓ Complete - YandBox'
@@ -2932,30 +3038,28 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                 if (usage.estimated_cost !== undefined && usage.estimated_cost !== null) {
                     cost = usage.estimated_cost;
                 }
-                else if (this.provider === 'deepseek' && this.AI.DeepSeek) {
-                    cost = this.AI.DeepSeek._calculateCost(this.model, usage);
+                else if (provider === 'deepseek' && AI.DeepSeek) {
+                    cost = AI.DeepSeek._calculateCost(model, usage);
                 }
-                else if (this.provider === 'deepinfra' && this.AI.DeepInfra) {
-                    cost = this.AI.DeepInfra._calculateCost(this.model, usage);
+                else if (provider === 'deepinfra' && AI.DeepInfra) {
+                    cost = AI.DeepInfra._calculateCost(model, usage);
                 }
                 
                 if (tokens > 0 || cost > 0) {
-                    this.sessionCost += cost;
-                    this.totalCost += cost;
-                    this.requests.push({
-                        model: result.metadata.model || this.model || this.provider,
+                    this._recordGenerationCost(dir, {
+                        model: result.metadata.model || model || provider,
                         cost,
                         tokens,
                         time: new Date().toLocaleTimeString()
-                    });
+                    }, cost);
                 }
-            } else if (this.provider === 'local') {
-                this.requests.push({
-                    model: this.model || 'local-model',
+            } else if (provider === 'local') {
+                this._recordGenerationCost(dir, {
+                    model: model || 'local-model',
                     cost: 0,
                     tokens: tokenCount,
                     time: new Date().toLocaleTimeString()
-                });
+                }, 0);
             }
             
             this.saveConfig();
@@ -2965,10 +3069,8 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
             
             console.error('Generation error:', error);
             
-            if (this.currentGeneration?.backupHtml) {
-                writeFileSync('./main.html', this.currentGeneration.backupHtml, 'utf8');
-                this.broadcastSSE({ type: 'update-html', html: this.currentGeneration.backupHtml });
-            }
+            writeFileSync(path.join(dir, 'main.html'), gen.backupHtml, 'utf8');
+            this._sendDraftEvent(dir, { type: 'update-html', html: gen.backupHtml });
             
             if (!chatRes.writableEnded) {
                 chatRes.write(`data: ${JSON.stringify({ type: 'token', token: '❌ Error: ' + error.message })}\n\n`);
@@ -2976,9 +3078,7 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                 chatRes.end();
             }
         } finally {
-            globalThis.fetch = this._originalFetch;
-            this._originalFetch = null;
-            this.currentGeneration = null;
+            if (this.generations.get(dir) === gen) this.generations.delete(dir);
             this._resetProgress();
         }
     }
@@ -3467,12 +3567,12 @@ function renameDraft(from, to) {
     if (badTo) return { ok: false, error: badTo };
     if (from === to) return { ok: true };
     const isActive = from === APP.name;
-    if (isActive && APP.yandbox && APP.yandbox.currentGeneration) {
-        return { ok: false, error: 'A generation is in progress' };
-    }
     const src = instanceDir(from);
     const dst = instanceDir(to);
     if (!existsSync(src)) return { ok: false, error: 'Draft not found' };
+    if (APP.yandbox && APP.yandbox.generations && APP.yandbox.generations.has(src)) {
+        return { ok: false, error: 'A generation is in progress in this draft' };
+    }
     if (existsSync(dst)) return { ok: false, error: 'A draft with that name already exists' };
     if (!isActive) {
         const owner = lockOwner(src);
@@ -3525,6 +3625,9 @@ function deleteDraft(name) {
     if (name === APP.name) return { ok: false, error: 'Switch away from this draft before deleting it' };
     const dir = instanceDir(name);
     if (!existsSync(dir)) return { ok: false, error: 'Draft not found' };
+    if (APP.yandbox && APP.yandbox.generations && APP.yandbox.generations.has(dir)) {
+        return { ok: false, error: 'A generation is in progress in this draft' };
+    }
     const owner = lockOwner(dir);
     if (owner) return { ok: false, error: 'Draft is in use by another process (PID ' + owner.pid + ')' };
     try {

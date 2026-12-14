@@ -1607,6 +1607,7 @@ const html = `<!DOCTYPE html>
             if (d.__ok && d.success) {
                 localStorage.removeItem('chatHistory');
                 chatContent.innerHTML = '';
+                ybResetChatStream();
                 ybLoadDrafts();
                 ybMsg('Switched to ' + name);
                 ybHideDrafts();
@@ -1644,6 +1645,7 @@ const html = `<!DOCTYPE html>
                 if (newDraftInput) newDraftInput.value = '';
                 localStorage.removeItem('chatHistory');
                 chatContent.innerHTML = '';
+                ybResetChatStream();
                 if (d.projectId) ybProjectId = d.projectId;
                 ybLoadDrafts(ybProjectId);
                 ybMsg('Created ' + name);
@@ -2016,6 +2018,21 @@ const html = `<!DOCTYPE html>
     // ---------- Message handling (UNCHANGED from original working version) ----------
     let responseBeingProcessed = false;
     let aiMessageContainer = null;
+    let chatStreamSeq = 0;
+    let activeReader = null;
+
+    // Called when the widget moves to another draft. The previous generation keeps
+    // running on the server; the widget just stops waiting for its stream so a new
+    // generation can be started in the draft now displayed.
+    function ybResetChatStream() {
+        chatStreamSeq++;
+        try { if (activeReader) activeReader.cancel(); } catch (e) {}
+        activeReader = null;
+        aiMessageContainer = null;
+        responseBeingProcessed = false;
+        chatInput.disabled = false;
+        sendButton.disabled = false;
+    }
 
     function saveChatState() {
         localStorage.setItem('chatHistory', chatContent.innerHTML);
@@ -2029,6 +2046,8 @@ const html = `<!DOCTYPE html>
     async function sendMessage() {
         const message = chatInput.value.trim();
         if (!message || responseBeingProcessed) return;
+
+        const mySeq = ++chatStreamSeq;
 
         chatInput.disabled = true;
         sendButton.disabled = true;
@@ -2050,21 +2069,25 @@ const html = `<!DOCTYPE html>
             });
 
             const reader = response.body.getReader();
+            activeReader = reader;
             const decoder = new TextDecoder();
             let buffer = '';
 
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
+                if (mySeq !== chatStreamSeq) { try { reader.cancel(); } catch (e) {} break; }
 
                 buffer += decoder.decode(value, { stream: true });
                 const lines = buffer.split('\\n');
                 buffer = lines.pop();
 
                 for (const line of lines) {
+                    if (mySeq !== chatStreamSeq) break;
                     if (line.startsWith('data: ')) {
                         const data = line.slice(6);
                         if (data === '{"type":"end"}') {
+                            if (mySeq !== chatStreamSeq) return;
                             chatInput.disabled = false;
                             sendButton.disabled = false;
                             responseBeingProcessed = false;
@@ -2094,9 +2117,12 @@ const html = `<!DOCTYPE html>
         } catch (error) {
             console.error('Send error:', error);
         } finally {
-            chatInput.disabled = false;
-            sendButton.disabled = false;
-            responseBeingProcessed = false;
+            if (mySeq === chatStreamSeq) {
+                activeReader = null;
+                chatInput.disabled = false;
+                sendButton.disabled = false;
+                responseBeingProcessed = false;
+            }
         }
     }
 
