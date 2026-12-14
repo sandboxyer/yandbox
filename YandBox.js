@@ -2968,7 +2968,7 @@ async function menuScreen() {
 
 // ============ TERMINAL ADMIN DASHBOARD (real time: cost, users, configs, instances) ============
 const DB_TABS = ['Overview', 'Users', 'Configs', 'Drafts', 'Costs'];
-const DB_STATE = { tab: null, exitHook: false };
+const DB_STATE = { tab: null, exitHook: false, userCursor: 0, userFilter: '', userDetail: null };
 const DB_INST_CACHE = { at: 0, list: [] };
 
 const dbVis = s => stripAnsi(s).length;
@@ -3054,6 +3054,50 @@ function dbInstances() {
     );
 }
 
+function dbUserRecord(id) {
+    const u = dbUsers();
+    return u.ok ? (u.users.find(x => x.id === id) || null) : null;
+}
+
+function dbUserDetailBody(w) {
+    const inner = w - 3;
+    const lab = s => dbG(s.padEnd(11));
+    const sep = dbG('─'.repeat(inner));
+    const maxBody = Math.max(6, dbRowsAvail() - 10);
+    const L = [];
+    const rec = dbUserRecord(DB_STATE.userDetail);
+    if (!rec) {
+        L.push('\x1b[31mUser not found\x1b[0m');
+        return L;
+    }
+    let draftOrder = [];
+    try {
+        const db = loadUsersDb();
+        const full = db.users.find(x => x.id === rec.id);
+        if (full && Array.isArray(full.draftOrder)) draftOrder = full.draftOrder;
+    } catch (err) {}
+    L.push(lab('EMAIL') + '\x1b[1m' + clip(rec.email, 44) + '\x1b[0m');
+    L.push(lab('USER ID') + dbG(clip(rec.id, 50)));
+    L.push(lab('CREATED') + dbG(dbDate(rec.createdAt)));
+    L.push(lab('LAST LOGIN') + dbG(dbDate(rec.lastLoginAt)));
+    L.push(lab('SESSIONS') + (rec.sessions ? '\x1b[32m' + rec.sessions + ' active\x1b[0m' : dbG('none')));
+    L.push(lab('DRAFT ORDER') + (draftOrder.length ? clip(draftOrder.join(', '), 50) : dbG('default (none saved)')));
+    L.push(sep);
+    const insts = dbInstances();
+    L.push(dbG('DRAFTS (' + insts.length + ')'));
+    const maxCost = Math.max(0, ...insts.map(i => i.cost || 0));
+    L.push(dbG('STATUS      NAME                    MODE       COST         '));
+    if (!insts.length) L.push(dbG('  No drafts yet - create one from the chat widget'));
+    insts.forEach(i => {
+        const st = i.current ? '\x1b[32m● current\x1b[0m' : (i.pid ? '\x1b[31m✖ PID ' + i.pid + '\x1b[0m' : dbG('○ free'));
+        L.push(dbPad(st, 12) + clip(i.name, 22).padEnd(24) + dbG(String(i.mode).padEnd(11)) +
+            '\x1b[31m' + dbMoney(i.cost).padEnd(13) + '\x1b[0m' + dbBar(maxCost ? (i.cost || 0) / maxCost : 0, 12));
+    });
+    L.push(sep);
+    L.push(dbG('folder ') + clip(INSTANCES_ROOT, 56));
+    return L.slice(0, maxBody);
+}
+
 function dbBody(tab, w) {
     const y = APP.yandbox;
     const inner = w - 3;
@@ -3106,18 +3150,33 @@ function dbBody(tab, w) {
         if (!u.ok) {
             L.push('\x1b[31mUsers file error: ' + clip(u.error, 50) + '\x1b[0m');
         } else {
+            const filter = String(DB_STATE.userFilter || '').toLowerCase();
+            const users = u.users.filter(x => !filter || x.email.toLowerCase().indexOf(filter) !== -1);
+            if (DB_STATE.userCursor >= users.length) DB_STATE.userCursor = Math.max(0, users.length - 1);
             const emailW = Math.max(16, inner - 42);
             L.push(dbG('EMAIL'.padEnd(emailW) + '  ' + 'CREATED'.padEnd(16) + '  ' + 'LAST LOGIN'.padEnd(16) + '  SESS'));
             L.push(sep);
             const room = Math.max(1, maxBody - 4);
-            u.users.slice(0, room).forEach(x => {
-                L.push('\x1b[1m' + clip(x.email, emailW).padEnd(emailW) + '\x1b[0m  ' + dbG(dbDate(x.createdAt).padEnd(16)) + '  ' +
-                    dbG(dbDate(x.lastLoginAt).padEnd(16)) + '  ' + (x.sessions ? '\x1b[32m' + x.sessions + '\x1b[0m' : dbG('0')));
+            const start = users.length > room
+                ? Math.min(Math.max((DB_STATE.userCursor || 0) - Math.floor(room / 2), 0), users.length - room)
+                : 0;
+            users.slice(start, start + room).forEach((x, i) => {
+                const sel = (start + i) === (DB_STATE.userCursor || 0);
+                const emailStr = clip(x.email, emailW).padEnd(emailW);
+                const created = dbDate(x.createdAt).padEnd(16);
+                const last = dbDate(x.lastLoginAt).padEnd(16);
+                const sess = x.sessions ? String(x.sessions) : '0';
+                if (sel) {
+                    L.push('\x1b[7m\x1b[1m' + clip(emailStr + '  ' + created + '  ' + last + '  ' + sess, inner) + '\x1b[0m');
+                } else {
+                    L.push('\x1b[1m' + emailStr + '\x1b[0m  ' + dbG(created) + '  ' +
+                        dbG(last) + '  ' + (x.sessions ? '\x1b[32m' + sess + '\x1b[0m' : dbG(sess)));
+                }
             });
-            if (u.users.length === 0) L.push(dbG('No users yet - press n to create one'));
-            if (u.users.length > room) L.push(dbG('... +' + (u.users.length - room) + ' more'));
+            if (users.length === 0) L.push(dbG(filter ? 'No user matches "' + DB_STATE.userFilter + '" - press / to change the filter' : 'No users yet - press n to create one'));
+            if (users.length > room) L.push(dbG('... ' + (start + 1) + '-' + Math.min(start + room, users.length) + ' of ' + users.length));
             L.push(sep);
-            L.push(dbG(u.users.length + ' users · ' + u.active + ' active sessions · ' + u.newToday + ' new today'));
+            L.push(dbG(u.users.length + ' users · ' + u.active + ' active sessions · ' + u.newToday + ' new today' + (filter ? '  ·  filter: "' + DB_STATE.userFilter + '"' : '')));
         }
     } else if (tab === 2) {
         const saved = loadGlobalSaved();
@@ -3186,7 +3245,7 @@ function dbFooter(tab) {
     const nav = dbK('Tab') + dbG('/') + dbK('←→') + dbG('/') + dbK('1-5') + dbG(' switch  ') + dbK('i') + dbG(' instance  ') + dbK('q') + dbG(' quit');
     let own = '';
     if (tab === 0) own = dbK('g') + dbG(' mode  ') + dbK('c') + dbG(' clear chat history');
-    else if (tab === 1) own = dbK('n') + dbG(' new  ') + dbK('p') + dbG(' password  ') + dbK('o') + dbG(' sign out  ') + dbK('d') + dbG(' delete');
+    else if (tab === 1) own = dbK('↑↓') + dbG(' select  ') + dbK('Enter') + dbG(' open  ') + dbK('/') + dbG(' search  ') + dbK('n') + dbG(' new  ') + dbK('p') + dbG(' password  ') + dbK('o') + dbG(' sign out  ') + dbK('d') + dbG(' delete');
     else if (tab === 2) own = dbK('s') + dbG(' select  ') + dbK('m') + dbG(' model  ') + dbK('a') + dbG(' add  ') + dbK('d') + dbG(' delete  ') + dbK('g') + dbG(' mode  ') + dbK('e') + dbG(' domain');
     else if (tab === 3) own = dbG('Drafts are created & switched from the chat widget');
     return own ? [own, nav] : [nav];
@@ -3201,24 +3260,35 @@ function dbDraw() {
         return cy('║') + dbPad(' ' + t, w - 2) + cy('║');
     };
     const line = (a, b, c) => cy(a + b.repeat(w - 2) + c);
+    const inDetail = !!DB_STATE.userDetail;
     let body;
-    try { body = dbBody(tab, w); } catch (err) { body = ['\x1b[31mRender error: ' + err.message + '\x1b[0m']; }
+    try { body = inDetail ? dbUserDetailBody(w) : dbBody(tab, w); } catch (err) { body = ['\x1b[31mRender error: ' + err.message + '\x1b[0m']; }
 
     const left = '\x1b[1m\x1b[34mY.\x1b[0m \x1b[1mYandBox Admin\x1b[0m';
     const right = '\x1b[32m● LIVE\x1b[0m ' + dbG(new Date().toLocaleTimeString());
-    const tabsLine = DB_TABS.map((t, i) => i === tab
-        ? '\x1b[7m\x1b[1m ' + (i + 1) + ' ' + t + ' \x1b[0m'
-        : dbG(' ' + (i + 1) + ' ' + t + ' ')).join(' ');
+    let midLine;
+    if (inDetail) {
+        const rec = dbUserRecord(DB_STATE.userDetail);
+        midLine = '\x1b[7m\x1b[1m ' + ('User · ' + (rec ? rec.email : DB_STATE.userDetail)) + ' \x1b[0m';
+    } else {
+        midLine = DB_TABS.map((t, i) => i === tab
+            ? '\x1b[7m\x1b[1m ' + (i + 1) + ' ' + t + ' \x1b[0m'
+            : dbG(' ' + (i + 1) + ' ' + t + ' ')).join(' ');
+    }
 
     const out = [];
     out.push(line('╔', '═', '╗'));
     out.push(row(left + ' '.repeat(Math.max(1, w - 3 - dbVis(left) - dbVis(right))) + right));
     out.push(line('╠', '═', '╣'));
-    out.push(row(tabsLine));
+    out.push(row(midLine));
     out.push(line('╠', '═', '╣'));
     body.forEach(l => out.push(row(l)));
     out.push(line('╠', '═', '╣'));
-    dbFooter(tab).forEach(l => out.push(row(l)));
+    if (inDetail) {
+        [dbK('Esc') + dbG('/') + dbK('q') + dbG(' back  ·  ') + dbG('drafts are managed from the chat widget')].forEach(l => out.push(row(l)));
+    } else {
+        dbFooter(tab).forEach(l => out.push(row(l)));
+    }
     out.push(line('╚', '═', '╝'));
     if (APP.notice) out.push(' ' + APP.notice);
     process.stdout.write('\x1b[H' + out.map(l => l + '\x1b[K').join('\n') + '\n\x1b[J');
@@ -3327,6 +3397,25 @@ async function actUserDelete() {
     setNotice('User ' + u.email + ' deleted');
 }
 
+function actUserOpen() {
+    const u = dbUsers();
+    if (!u.ok) return setNotice('Users file error: ' + u.error, false);
+    const filter = String(DB_STATE.userFilter || '').toLowerCase();
+    const users = u.users.filter(x => !filter || x.email.toLowerCase().indexOf(filter) !== -1);
+    const user = users[DB_STATE.userCursor || 0];
+    if (!user) return setNotice('No user selected - use / to search', false);
+    DB_STATE.userDetail = user.id;
+}
+
+async function actUserSearch() {
+    console.clear();
+    console.log('\x1b[36mCurrent filter:\x1b[0m ' + (DB_STATE.userFilter || '\x1b[90m(none)\x1b[0m'));
+    const v = ((await question('\x1b[36mSearch users by email (empty clears):\x1b[0m \x1b[90m> \x1b[0m')) || '').trim();
+    DB_STATE.userFilter = v;
+    DB_STATE.userCursor = 0;
+    setNotice(v ? 'Filter: "' + v + '"' : 'Filter cleared');
+}
+
 function actCycleMode() {
     const y = APP.yandbox;
     if (!y) return setNotice('Open an instance first - press i', false);
@@ -3376,6 +3465,11 @@ async function dashboardScreen() {
         try { k = await readKey(); } finally { clearInterval(timer); }
         APP.notice = '';
 
+        if (DB_STATE.userDetail) {
+            if (k.name === 'escape' || k.name === 'q' || k.name === 'left' || k.name === 'backspace') DB_STATE.userDetail = null;
+            continue;
+        }
+
         const n = DB_TABS.length;
         const tab = DB_STATE.tab;
         if (k.name === 'tab' || k.name === 'right') DB_STATE.tab = (tab + 1) % n;
@@ -3386,10 +3480,14 @@ async function dashboardScreen() {
             if (k.name === 'g') await run(actCycleMode);
             else if (k.name === 'c') await run(actClearChat);
         } else if (tab === 1) {
-            if (k.name === 'n') await run(actUserCreate);
+            if (k.name === 'up') DB_STATE.userCursor = Math.max(0, (DB_STATE.userCursor || 0) - 1);
+            else if (k.name === 'down') DB_STATE.userCursor = (DB_STATE.userCursor || 0) + 1;
+            else if (k.name === 'return' || k.name === 'enter') actUserOpen();
+            else if (k.name === 'n') await run(actUserCreate);
             else if (k.name === 'p') await run(actUserPassword);
             else if (k.name === 'o') await run(actUserSignout);
             else if (k.name === 'd') await run(actUserDelete);
+            else if (k.ch === '/') await run(actUserSearch);
         } else if (tab === 2) {
             if (k.name === 's') await run(actSelectConfig);
             else if (k.name === 'm') await run(actChangeModel);
