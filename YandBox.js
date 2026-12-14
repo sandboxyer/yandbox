@@ -76,8 +76,8 @@ function migrateLegacyConfig() {
 }
 
 function validateInstanceName(name) {
-    if (!name || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) {
-        return 'Invalid instance name (letters, numbers, "-" and "_", max 64 chars)';
+    if (!name || !/^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$/.test(name)) {
+        return 'Invalid instance name (letters, numbers, spaces, "-" and "_", max 64 chars)';
     }
     if (RESERVED_NAMES.includes(name)) return '"' + name + '" is a reserved word';
     return null;
@@ -1270,6 +1270,17 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         try {
             this.broadcastSSE({ type: 'update-html', html: readFileSync('./main.html', 'utf8') });
         } catch (err) {}
+    }
+
+    // The active draft directory was renamed on disk: follow it without switching instances
+    adoptRenamedDir(dir) {
+        try { if (this._mainWatcher) this._mainWatcher.close(); } catch (err) {}
+        try { process.chdir(dir); } catch (err) {}
+        this.tokenPath = path.join(process.cwd(), 'yandbox-config.json');
+        this.logPath = path.join(process.cwd(), 'yandbox-log.json');
+        this.versionsPath = path.join(process.cwd(), 'yandbox-versions.json');
+        this.chatHistoryPath = path.join(process.cwd(), 'yandbox-chat-history.json');
+        this._watchMainHtml();
     }
 
     async ensureBaseFiles() {
@@ -2649,21 +2660,38 @@ function saveActiveDraft(name) {
     } catch (err) {}
 }
 
-// Rename a draft directory (the active draft cannot be renamed)
+// Rename a draft directory. The active draft (including the only one) can be renamed
+// too: the running process follows the renamed directory so the widget keeps working.
 function renameDraft(from, to) {
     const badFrom = validateInstanceName(from);
     if (badFrom) return { ok: false, error: badFrom };
     const badTo = validateInstanceName(to);
     if (badTo) return { ok: false, error: badTo };
-    if (from === APP.name) return { ok: false, error: 'Switch away from this draft before renaming it' };
+    if (from === to) return { ok: true };
+    const isActive = from === APP.name;
+    if (isActive && APP.yandbox && APP.yandbox.currentGeneration) {
+        return { ok: false, error: 'A generation is in progress' };
+    }
     const src = instanceDir(from);
     const dst = instanceDir(to);
     if (!existsSync(src)) return { ok: false, error: 'Draft not found' };
     if (existsSync(dst)) return { ok: false, error: 'A draft with that name already exists' };
-    const owner = lockOwner(src);
-    if (owner) return { ok: false, error: 'Draft is in use by another process (PID ' + owner.pid + ')' };
+    if (!isActive) {
+        const owner = lockOwner(src);
+        if (owner) return { ok: false, error: 'Draft is in use by another process (PID ' + owner.pid + ')' };
+    }
     try {
         renameSync(src, dst);
+        if (isActive) {
+            // follow the directory: update the process bookkeeping (no restart needed)
+            if (HELD_LOCKS.has(src)) { HELD_LOCKS.delete(src); HELD_LOCKS.add(dst); }
+            APP.name = to;
+            APP.dir = dst;
+            if (APP.yandbox) {
+                try { APP.yandbox.adoptRenamedDir(dst); } catch (err) {}
+            }
+            saveActiveDraft(to);
+        }
         // keep the renamed draft in the same position of every user's saved order
         try {
             const db = loadUsersDb();

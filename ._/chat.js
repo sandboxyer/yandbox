@@ -253,7 +253,7 @@ const html = `<!DOCTYPE html>
         display: block;
         height: 26px;
         line-height: 26px;
-        max-width: 96px;
+        max-width: 150px;
         padding: 0 11px;
         border-radius: 999px;
         background: #e6ecf7;
@@ -677,7 +677,17 @@ const html = `<!DOCTYPE html>
     }
 
     function ybClean(v) {
-        return String(v || '').trim().split(' ').join('-');
+        return String(v || '').trim().split(' ').filter(function(p){ return p.length; }).join(' ');
+    }
+
+    // Gentle, smooth label scaling: from 10 characters on the chip font shrinks by
+    // only 0.12px per extra character (floor 8px) so long names fit a little better
+    // before any ellipsis is needed. The slope is intentionally tiny.
+    function ybChipFontSize(name) {
+        var len = String(name || '').length;
+        var base = 12, start = 10, step = 0.12, min = 8;
+        if (len <= start) return base;
+        return Math.max(min, base - (len - start) * step);
     }
 
     function ybOn(id, ev, fn) {
@@ -705,6 +715,7 @@ const html = `<!DOCTYPE html>
         c.dataset.name = dr.name;
         c.tabIndex = 0;
         c.textContent = dr.name;
+        c.style.fontSize = ybChipFontSize(dr.name) + 'px';
         c.title = (dr.active ? dr.name + ' (click to rename)' : dr.name) + ' · drag to reorder · right-click for options';
         c.addEventListener('click', function(e){
             if (ybSuppressChipClick) { ybSuppressChipClick = false; e.stopPropagation(); return; }
@@ -748,6 +759,7 @@ const html = `<!DOCTYPE html>
     function ybEditChip(chip, name) {
         if (chip.classList.contains('edit')) return;
         chip.classList.add('edit');
+        chip.style.fontSize = '';
         chip.textContent = '';
         var inp = document.createElement('input');
         inp.type = 'text';
@@ -1132,35 +1144,15 @@ const html = `<!DOCTYPE html>
         });
     }
 
-    // Renaming the ACTIVE draft: the server refuses it, so move to another draft, rename, and come back.
+    // Rename any draft (active or not). The server renames the active draft in place,
+    // so even when only one draft exists it can be renamed directly.
     function ybRenameDraft(from, to) {
         to = ybClean(to);
         if (!to || to === from) { ybRenderStrip(); ybRenderAll(); return Promise.resolve(); }
-        if (from !== currentDraft) {
-            return ybApi('/api/drafts/rename', { from: from, to: to }).then(function(d){
-                ybMsg(d.__ok && d.success ? 'Renamed to ' + to : ((d && d.error) || 'Rename failed'));
-                return ybLoadDrafts();
-            });
-        }
-        var other = null;
-        ybDrafts.forEach(function(x){ if (!other && !x.active) other = x.name; });
-        if (!other) {
-            ybMsg('Create another draft first to rename this one');
-            ybRenderStrip();
-            ybRenderAll();
-            return Promise.resolve();
-        }
-        return ybApi('/api/drafts/switch', { name: other }).then(function(d){
-            if (!(d.__ok && d.success)) {
-                ybMsg((d && d.error) || 'Could not rename right now');
-                return;
-            }
-            return ybApi('/api/drafts/rename', { from: from, to: to }).then(function(r){
-                var ok = r.__ok && r.success;
-                ybMsg(ok ? 'Renamed to ' + to : ((r && r.error) || 'Rename failed'));
-                return ybApi('/api/drafts/switch', { name: ok ? to : from });
-            });
-        }).then(function(){ return ybLoadDrafts(); });
+        return ybApi('/api/drafts/rename', { from: from, to: to }).then(function(d){
+            ybMsg(d.__ok && d.success ? 'Renamed to ' + to : ((d && d.error) || 'Rename failed'));
+            return ybLoadDrafts();
+        });
     }
 
     function ybDeleteDraft(name) {
