@@ -233,12 +233,7 @@ const html = `<!DOCTYPE html>
         position: relative;
         flex: 1;
         min-width: 0;
-        display: grid;
-        grid-template-rows: repeat(2, 26px);
-        grid-auto-flow: column;
-        grid-auto-columns: max-content;
-        gap: 6px;
-        padding: 0 12px;
+        height: 58px;
         overflow-x: auto;
         overflow-y: hidden;
         scrollbar-width: none;
@@ -250,13 +245,16 @@ const html = `<!DOCTYPE html>
     #yb-strip::-webkit-scrollbar { display: none; }
     #yb-strip.drag { cursor: grabbing; }
     .yb-chip {
+        position: absolute;
+        left: 0;
+        top: 0;
         display: block;
         height: 26px;
         line-height: 26px;
         max-width: 150px;
-        /* Each chip hugs its OWN text: it no longer stretches to the width of the
-           other chip sharing its grid column, so a short name never gets a big
-           empty pill just because the chip above it is long. */
+        /* Each chip hugs its OWN text and is placed by ybLayoutStrip(): the two
+           rows pack independently, so a short chip never gets a big empty pill
+           (or a gap) just because the chip in the other row is long. */
         width: max-content;
         justify-self: start;
         padding: 0 11px;
@@ -763,10 +761,49 @@ const html = `<!DOCTYPE html>
         return c;
     }
 
+    // Chips are packed like a puzzle on two rows: every chip keeps its own width
+    // and each row is laid out on its own, so a short chip never inherits the
+    // width of the chip above/below it (no big empty slot). The strip keeps
+    // scrolling sideways; this only assigns the left/top of each chip.
+    var YB_CHIP_H = 26;
+    var YB_CHIP_GAP = 6;
+    var YB_CHIP_PAD = 12;
+
+    function ybLayoutStrip() {
+        if (!draftsStrip || !draftsStrip.offsetWidth) return;
+        var chips = draftsStrip.querySelectorAll('.yb-chip');
+        var widths = [];
+        var i, c;
+        for (i = 0; i < chips.length; i++) {
+            c = chips[i];
+            widths.push(c.style.display === 'none' ? -1 : c.offsetWidth);
+        }
+        var x = [YB_CHIP_PAD, YB_CHIP_PAD];
+        var row = 0;
+        for (i = 0; i < chips.length; i++) {
+            if (widths[i] < 0) continue;
+            chips[i].style.left = x[row] + 'px';
+            chips[i].style.top = (row * (YB_CHIP_H + YB_CHIP_GAP)) + 'px';
+            x[row] += widths[i] + YB_CHIP_GAP;
+            row = 1 - row;
+        }
+    }
+
+    // The strip has no size while the widget is closed: re-pack as soon as it
+    // gets one (widget opened) or when its width changes.
+    if (draftsStrip) {
+        if (window.ResizeObserver) {
+            new ResizeObserver(function(){ ybLayoutStrip(); }).observe(draftsStrip);
+        } else {
+            window.addEventListener('resize', ybLayoutStrip);
+        }
+    }
+
     function ybRenderStrip() {
         if (!draftsStrip) return;
         draftsStrip.innerHTML = '';
         ybDrafts.forEach(function(dr){ draftsStrip.appendChild(ybChip(dr)); });
+        ybLayoutStrip();
         ybCenterActive();
     }
 
@@ -790,6 +827,7 @@ const html = `<!DOCTYPE html>
         gear.title = 'Manage this draft';
         gear.innerHTML = YB_GEAR_SVG;
         chip.appendChild(gear);
+        ybLayoutStrip();
         var done = false;
         function finish(save) {
             if (done) return;
@@ -834,6 +872,7 @@ const html = `<!DOCTYPE html>
         inp.setAttribute('autocomplete', 'off');
         chip.appendChild(inp);
         draftsStrip.insertBefore(chip, draftsStrip.firstChild);
+        ybLayoutStrip();
         draftsStrip.scrollLeft = 0;
         var done = false;
         function finish(save) {
@@ -1007,6 +1046,7 @@ const html = `<!DOCTYPE html>
         }
         if (ref) strip.insertBefore(ph, ref);
         else strip.appendChild(ph);
+        ybLayoutStrip();
         for (var j = 0; j < before.length; j++) {
             var b = before[j];
             var nr = b.el.getBoundingClientRect();
@@ -1110,6 +1150,7 @@ const html = `<!DOCTYPE html>
 
         // Hide the real chip while the ghost takes over
         chip.style.display = 'none';
+        ybLayoutStrip();
 
         ybDrag = {
             chip: chip,
@@ -1167,6 +1208,7 @@ const html = `<!DOCTYPE html>
         d.chip.style.transition = 'none';
 
         // Where does the chip sit now?
+        ybLayoutStrip();
         var targetRc = d.chip.getBoundingClientRect();
         var dx = ghostRc.left - targetRc.left;
         var dy = ghostRc.top - targetRc.top;
@@ -1445,20 +1487,14 @@ const html = `<!DOCTYPE html>
         window.addEventListener('mousemove', function(e){
             if (!stripDown) return;
             if (dragChip) {
-                if (!dragActive) {
+                if (!ybDrag) {
                     if (Math.abs(e.clientX - dragStartX) < 6 && Math.abs(e.clientY - dragStartY) < 6) return;
                     dragActive = true;
                     stripMoved = true;
-                    var rc0 = dragChip.getBoundingClientRect();
-                    dragGrabX = dragStartX - rc0.left;
-                    dragGrabY = dragStartY - rc0.top;
-                    dragChip.classList.add('dragging');
-                    draftsStrip.classList.add('drag');
+                    ybStartChipDrag(dragChip, e.clientX, e.clientY);
                 }
                 e.preventDefault();
-                dragChip.style.transform = '';
-                ybReorderMove(dragChip, e.clientX, e.clientY);
-                ybPlaceDragChip(dragChip, e.clientX, e.clientY);
+                ybMoveChipDrag(e.clientX, e.clientY);
                 return;
             }
             var dx = e.clientX - stripX;
@@ -1471,14 +1507,9 @@ const html = `<!DOCTYPE html>
         function stripEnd() {
             if (!stripDown) return;
             stripDown = false;
-            if (dragActive && dragChip) {
-                var dropped = dragChip;
-                dropped.classList.remove('dragging');
-                dropped.style.transform = '';
-                dragChip = null;
-                dragActive = false;
-                // let the chip settle softly into its slot before the strip is rebuilt
-                setTimeout(function(){ ybCommitChipOrder(); }, 230);
+            if (ybDrag) {
+                // settles the chip into its slot, then persists the new order
+                ybEndChipDrag();
             }
             dragChip = null;
             dragActive = false;
