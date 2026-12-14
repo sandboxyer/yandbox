@@ -13,6 +13,7 @@ import { mkdirSync, openSync, closeSync, statSync, readdirSync, rmSync } from 'f
 import { renameSync } from 'fs';
 import crypto from 'crypto';
 import { fsyncSync, copyFileSync } from 'fs';
+import { cpSync, realpathSync } from 'fs';
 import { AsyncLocalStorage } from 'async_hooks';
 
 // Per-generation async context: the shared fetch wrapper attaches the AbortSignal
@@ -36,7 +37,7 @@ globalThis.fetch = (url, options) => {
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GLOBAL_DIR = path.join(os.homedir(), '.yandbox');
 const GLOBAL_CONFIG_PATH = path.join(GLOBAL_DIR, 'yandbox-config.json');
-const INSTANCES_ROOT = path.join(process.cwd(), 'drafts');
+const INSTANCES_ROOT = path.join(GLOBAL_DIR, 'drafts');
 const LOCK_FILE = '.yandbox.lock';
 const RESERVED_NAMES = ['new', 'reset', 'keys', 'models'];
 const HELD_LOCKS = new Set();
@@ -89,7 +90,7 @@ function migrateLegacyConfig() {
     mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
     if (existsSync(GLOBAL_CONFIG_PATH) || existsSync(MAIN_DB_PATH)) return;
     const candidates = [
-        path.join(INSTANCES_ROOT, 'yandbox-config.json'),
+        path.join(process.cwd(), 'drafts', 'yandbox-config.json'),
         path.join(APP_DIR, 'yandbox-config.json')
     ];
     for (const file of candidates) {
@@ -107,6 +108,65 @@ function migrateLegacyConfig() {
             console.log('\x1b[32m✓ Existing configuration imported to ' + MAIN_DB_PATH + '\x1b[0m');
             return;
         } catch (err) {}
+    }
+}
+
+// Move the drafts that were kept inside the installation / launch folder to the global folder.
+// The originals are not deleted: they are set aside in "drafts.migrated" next to the old folder.
+function migrateLegacyDrafts() {
+    mkdirSync(INSTANCES_ROOT, { recursive: true });
+    const roots = new Set();
+    for (const dir of [path.join(process.cwd(), 'drafts'), path.join(APP_DIR, 'drafts')]) {
+        try { roots.add(realpathSync(dir)); } catch (err) {}
+    }
+    roots.delete(realpathSync(INSTANCES_ROOT));
+
+    for (const root of roots) {
+        let names = [];
+        try {
+            names = readdirSync(root, { withFileTypes: true })
+                .filter(d => d.isDirectory() && !validateInstanceName(d.name) &&
+                    existsSync(path.join(root, d.name, 'yandbox-config.json')))
+                .map(d => d.name);
+        } catch (err) {}
+
+        for (const name of names) {
+            const source = path.join(root, name);
+            const temp = path.join(INSTANCES_ROOT, '.import-' + process.pid);
+            try {
+                if (!acquireLock(source).ok) {
+                    console.log('\x1b[33m! Draft "' + name + '" is in use and was not moved. Close the other process and start again.\x1b[0m');
+                    continue;
+                }
+                // never overwrite a draft that is already in the global folder
+                let id = name;
+                for (let n = 2; existsSync(instanceDir(id)); n++) id = name.slice(0, 58) + '-' + n;
+
+                rmSync(temp, { recursive: true, force: true });
+                cpSync(source, temp, {
+                    recursive: true,
+                    preserveTimestamps: true,
+                    filter: src => path.basename(src) !== LOCK_FILE
+                });
+                renameSync(temp, instanceDir(id));
+                try {
+                    const backupRoot = path.join(path.dirname(root), 'drafts.migrated');
+                    mkdirSync(backupRoot, { recursive: true });
+                    let backup = path.join(backupRoot, name);
+                    if (existsSync(backup)) backup += '-' + Date.now();
+                    renameSync(source, backup);
+                } catch (err) {
+                    rmSync(instanceDir(id), { recursive: true, force: true });
+                    throw err;
+                }
+                console.log('\x1b[32m✓ Draft "' + name + '" moved to ' + instanceDir(id) + '\x1b[0m');
+            } catch (err) {
+                try { rmSync(temp, { recursive: true, force: true }); } catch (e) {}
+                console.log('\x1b[31m✗ Could not move draft "' + name + '": ' + err.message + '\x1b[0m');
+            } finally {
+                releaseLock(source);
+            }
+        }
     }
 }
 
@@ -4991,6 +5051,7 @@ async function parseArgs() {
     const args = process.argv.slice(2);
     const config = {};
     migrateLegacyConfig();
+    migrateLegacyDrafts();
     let saved = loadGlobalSaved();
 
     // Instance = first positional arg (node YandBox.js myapp -> ./myapp). Commands keep working.
