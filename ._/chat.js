@@ -123,16 +123,30 @@ const html = `<!DOCTYPE html>
         letter-spacing: .2px;
     }
 
-    /* ---------- Project row: full-width soft pills between header and drafts ---------- */
+    /* ---------- Project row: label + soft pills (single row) ---------- */
     #yb-project-bar {
         display: flex;
         align-items: center;
         gap: 8px;
-        height: 46px;
-        padding: 0 12px 0 4px;
+        height: 44px;
+        padding: 0 12px 0 14px;
         background: #ffffff;
         border-bottom: 1px solid #eef2f9;
         flex-shrink: 0;
+    }
+    /* Small uppercase label shared by both selector bars (PROJECTS / PAGES) */
+    .yb-bar-label {
+        flex-shrink: 0;
+        width: 52px;
+        font-size: 9px;
+        font-weight: 700;
+        color: #94a3b8;
+        text-transform: uppercase;
+        letter-spacing: .5px;
+        line-height: 1;
+        user-select: none;
+        -webkit-user-select: none;
+        pointer-events: none;
     }
     #yb-projects {
         flex: 1;
@@ -140,7 +154,7 @@ const html = `<!DOCTYPE html>
         display: flex;
         align-items: center;
         gap: 6px;
-        padding: 0 10px;
+        padding: 0 12px;
         overflow-x: auto;
         overflow-y: hidden;
         scrollbar-width: none;
@@ -195,14 +209,15 @@ const html = `<!DOCTYPE html>
         -webkit-user-select: text;
     }
     #yb-new-project-name::placeholder { color: #94a3b8; }
+    /* Same 26px neutral button as the pages "+" / "⚙" so both rows match */
     #yb-proj-add {
-        width: 28px;
-        height: 28px;
+        width: 26px;
+        height: 26px;
         border: none;
         border-radius: 50%;
-        background: #f1f5fb;
-        color: #64748b;
-        font-size: 17px;
+        background: #e6ecf7;
+        color: #475569;
+        font-size: 16px;
         line-height: 1;
         padding: 0;
         flex-shrink: 0;
@@ -210,9 +225,9 @@ const html = `<!DOCTYPE html>
         display: flex;
         align-items: center;
         justify-content: center;
-        transition: background .2s ease, color .2s ease, transform .15s ease;
+        transition: background .15s, color .15s, transform .15s;
     }
-    #yb-proj-add:hover { background: #eaf0ff; color: #2f4fe0; }
+    #yb-proj-add:hover { background: #dbe4f4; color: #1e293b; }
     #yb-proj-add:active { transform: scale(.92); }
 
     #close-icon {
@@ -323,16 +338,18 @@ const html = `<!DOCTYPE html>
         cursor: auto;
     }
 
-    /* ---------- Drafts (pages): 2-row chip strip + settings + manager ---------- */
+    /* ---------- Drafts (pages): label + 2-row chip strip + settings + manager ---------- */
     #yb-drafts-bar {
         display: flex;
         align-items: flex-start;
         gap: 8px;
         padding: 8px 12px 10px 14px;
-        background: #f5f8fc;
+        background: #ffffff;
         border-bottom: 1px solid #eef2f9;
         flex-shrink: 0;
     }
+    /* The PAGES label sits on the first 26px chip row of the 58px strip */
+    #yb-drafts-bar .yb-bar-label { margin-top: 9px; }
     #yb-strip {
         position: relative;
         flex: 1;
@@ -424,7 +441,7 @@ const html = `<!DOCTYPE html>
 
     #yb-drafts-panel {
         position: absolute;
-        top: 98px;
+        top: 96px;
         left: 0;
         right: 0;
         bottom: 0;
@@ -713,10 +730,12 @@ const html = `<!DOCTYPE html>
             <div id="close-icon" title="Close"></div>
         </div>
         <div id="yb-project-bar">
+            <span class="yb-bar-label">Projects</span>
             <div id="yb-projects"></div>
             <button id="yb-proj-add" type="button" title="New project">+</button>
         </div>
         <div id="yb-drafts-bar">
+            <span class="yb-bar-label">Pages</span>
             <div id="yb-strip"></div>
             <div id="yb-side">
                 <button id="yb-add" type="button" title="New draft">+</button>
