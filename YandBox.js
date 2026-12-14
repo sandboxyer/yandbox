@@ -456,8 +456,21 @@ const AUTH_WIDGET_CSS = `
 #yb-auth .yb-go.busy{pointer-events:none}
 #yb-auth .yb-go.busy span{opacity:0}
 #yb-auth .yb-go.busy::after{content:'';position:absolute;width:18px;height:18px;border:2px solid rgba(255,255,255,.4);border-top-color:#fff;border-radius:50%;animation:ybSpin .7s linear infinite}
-#yb-logout{background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);color:#fff;font-size:11px;font-weight:600;padding:3px 10px;border-radius:999px;cursor:pointer}
-#yb-logout:hover{background:rgba(255,255,255,.3)}
+#yb-actions{position:relative;display:flex;align-items:center;gap:6px}
+#yb-actions .yb-ab{width:26px;height:26px;border-radius:50%;border:1px solid rgba(255,255,255,.32);background:rgba(255,255,255,.14);color:#fff;padding:0;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .15s}
+#yb-actions .yb-ab:hover{background:rgba(255,255,255,.28)}
+#yb-actions .yb-ab:active{transform:scale(.94)}
+#yb-actions .yb-ab svg{width:14px;height:14px;display:block;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+.yb-pop{position:absolute;top:34px;right:0;width:194px;background:#fff;color:#0f1b33;border-radius:14px;box-shadow:0 14px 34px rgba(0,0,0,.26);padding:10px;z-index:30;display:none;text-align:left;cursor:default}
+.yb-pop.open{display:block}
+.yb-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:10.5px;font-weight:700;color:#6b7b96;text-transform:uppercase;letter-spacing:.6px;padding:0 2px 8px}
+.yb-pop-x{width:20px;height:20px;border:0;border-radius:50%;background:#eef3fc;color:#6b7b96;padding:0;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .15s,color .15s}
+.yb-pop-x:hover{background:#e1eafb;color:#0f1b33}
+.yb-pop-x svg{width:10px;height:10px;display:block;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;pointer-events:none}
+.yb-pop-mail{font-size:12px;color:#0f1b33;padding:2px 2px 10px;word-break:break-all;border-bottom:1px solid #eef3fc;margin-bottom:8px}
+.yb-pop .yb-empty{color:#8a97ac;font-size:12px;padding:6px 2px 8px;text-align:center}
+.yb-pop #yb-logout{width:100%;text-align:left;background:transparent;border:0;border-radius:10px;padding:9px;font-size:13px;font-weight:600;color:#d93a3a;cursor:pointer}
+.yb-pop #yb-logout:hover{background:#fdecec}
 @media (prefers-reduced-motion:reduce){#yb-auth .yb-bg i,#yb-auth .yb-grid{animation:none}}
 `;
 
@@ -473,21 +486,104 @@ const AUTH_WIDGET_JS = `
     var header = document.getElementById('chat-box-header');
     var close = document.getElementById('close-icon');
     if (header && close) {
+      var SVG_X = '<svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="M6 6l12 12"/></svg>';
+      var SVG_BELL = '<svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>';
+      var SVG_CHAT = '<svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
+      var SVG_USER = '<svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
+
       var wrap = document.createElement('div');
-      wrap.style.cssText = 'display:flex;align-items:center;gap:10px';
+      wrap.id = 'yb-actions';
+
+      function mkBtn(icon, title) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'yb-ab';
+        b.title = title;
+        b.innerHTML = icon;
+        return b;
+      }
+
+      function mkPop(title) {
+        var p = document.createElement('div');
+        p.className = 'yb-pop';
+        var head = document.createElement('div');
+        head.className = 'yb-pop-head';
+        var t = document.createElement('span');
+        t.textContent = title;
+        var x = document.createElement('button');
+        x.type = 'button';
+        x.className = 'yb-pop-x';
+        x.title = 'Close';
+        x.innerHTML = SVG_X;
+        x.addEventListener('click', function(e){
+          e.stopPropagation();
+          p.classList.remove('open');
+        });
+        head.appendChild(t);
+        head.appendChild(x);
+        p.appendChild(head);
+        return p;
+      }
+
+      function mkEmpty(text) {
+        var d = document.createElement('div');
+        d.className = 'yb-empty';
+        d.textContent = text;
+        return d;
+      }
+
+      var notiBtn = mkBtn(SVG_BELL, 'Notifications');
+      var msgBtn = mkBtn(SVG_CHAT, 'Messages');
+      var profBtn = mkBtn(SVG_USER, 'Profile');
+
+      var notiPop = mkPop('Notifications');
+      notiPop.appendChild(mkEmpty('No notifications'));
+
+      var msgPop = mkPop('Messages');
+      msgPop.appendChild(mkEmpty('No messages'));
+
+      var profPop = mkPop('Profile');
+      var mail = document.createElement('div');
+      mail.className = 'yb-pop-mail';
+      mail.textContent = U.email;
+      profPop.appendChild(mail);
       var lb = document.createElement('button');
       lb.id = 'yb-logout';
       lb.type = 'button';
       lb.textContent = 'Logout';
-      lb.title = 'Signed in as ' + U.email;
       lb.addEventListener('click', function(e){
         e.stopPropagation();
         function done(){ location.reload(); }
         post('/api/auth/logout').then(done, done);
       });
-      header.appendChild(wrap);
-      wrap.appendChild(lb);
+      profPop.appendChild(lb);
+
+      function closePops(){
+        [notiPop, msgPop, profPop].forEach(function(p){ p.classList.remove('open'); });
+      }
+      function togglePop(pop, e){
+        e.stopPropagation();
+        var isOpen = pop.classList.contains('open');
+        closePops();
+        if (!isOpen) pop.classList.add('open');
+      }
+
+      notiBtn.addEventListener('click', function(e){ togglePop(notiPop, e); });
+      msgBtn.addEventListener('click', function(e){ togglePop(msgPop, e); });
+      profBtn.addEventListener('click', function(e){ togglePop(profPop, e); });
+
+      document.addEventListener('click', function(e){
+        if (!wrap.contains(e.target)) closePops();
+      });
+
+      wrap.appendChild(notiBtn);
+      wrap.appendChild(msgBtn);
+      wrap.appendChild(profBtn);
       wrap.appendChild(close);
+      wrap.appendChild(notiPop);
+      wrap.appendChild(msgPop);
+      wrap.appendChild(profPop);
+      header.appendChild(wrap);
     }
     return;
   }
@@ -1331,6 +1427,18 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             // Draft (page) management used by the chat widget
             if (pathname === '/api/drafts' && req.method === 'GET') {
                 const drafts = listInstances().map(n => ({ name: n, active: n === APP.name }));
+                // per-user saved draft order (users json); unknown drafts go last
+                try {
+                    const u = getSessionUser(req);
+                    const db = u ? loadUsersDb() : null;
+                    const rec = db ? db.users.find(x => x.id === u.id) : null;
+                    if (rec && Array.isArray(rec.draftOrder) && rec.draftOrder.length) {
+                        const rank = {};
+                        rec.draftOrder.forEach((n, i) => { rank[n] = i; });
+                        const pos = n => (rank[n] === undefined ? Number.MAX_SAFE_INTEGER : rank[n]);
+                        drafts.sort((a, b) => pos(a.name) - pos(b.name));
+                    }
+                } catch (err) {}
                 sendJson(res, 200, { drafts, active: APP.name, domain: loadGlobalSaved().domain || null });
                 return;
             }
@@ -1391,6 +1499,33 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                         const r = deleteDraft(String((b && b.name) || '').trim());
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
                         sendJson(res, 200, { success: true });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            // Save the draft order of the logged user (draft chips reordering in the chat widget)
+            if (pathname === '/api/drafts/order' && req.method === 'POST') {
+                readJsonBody(req, (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    try {
+                        const u = getSessionUser(req);
+                        if (!u) return sendJson(res, 401, { error: 'Not logged in' });
+                        const names = listInstances();
+                        const order = [];
+                        (Array.isArray(b && b.order) ? b.order : []).forEach(n => {
+                            const name = String(n);
+                            if (names.includes(name) && !order.includes(name)) order.push(name);
+                        });
+                        names.forEach(n => { if (!order.includes(n)) order.push(n); });
+                        const db = loadUsersDb();
+                        const rec = db.users.find(x => x.id === u.id);
+                        if (!rec) return sendJson(res, 404, { error: 'User not found' });
+                        rec.draftOrder = order;
+                        saveUsersDb(db);
+                        sendJson(res, 200, { success: true, order });
                     } catch (e) {
                         sendJson(res, 500, { error: e.message });
                     }
@@ -2529,6 +2664,21 @@ function renameDraft(from, to) {
     if (owner) return { ok: false, error: 'Draft is in use by another process (PID ' + owner.pid + ')' };
     try {
         renameSync(src, dst);
+        // keep the renamed draft in the same position of every user's saved order
+        try {
+            const db = loadUsersDb();
+            let changed = false;
+            db.users.forEach(u => {
+                if (Array.isArray(u.draftOrder)) {
+                    const i = u.draftOrder.indexOf(from);
+                    if (i !== -1) {
+                        u.draftOrder[i] = to;
+                        changed = true;
+                    }
+                }
+            });
+            if (changed) saveUsersDb(db);
+        } catch (err) {}
         return { ok: true };
     } catch (err) {
         return { ok: false, error: err.message };

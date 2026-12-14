@@ -406,6 +406,88 @@ const html = `<!DOCTYPE html>
         z-index: 9;
     }
     #yb-drafts-msg.show { opacity: 1; transform: none; }
+
+    /* ---------- Chip drag-to-reorder + manage button on the edit chip ---------- */
+    .yb-chip.dragging {
+        opacity: .85;
+        box-shadow: 0 8px 18px rgba(0,0,0,.3);
+        z-index: 2;
+    }
+    .yb-chip.edit {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+    }
+    .yb-chip .yb-gear {
+        flex-shrink: 0;
+        width: 20px;
+        height: 20px;
+        border: none;
+        border-radius: 50%;
+        background: #eef3fc;
+        color: #007BFF;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: background 0.15s;
+    }
+    .yb-chip .yb-gear:hover { background: #dbe8fb; }
+    .yb-chip .yb-gear:active { transform: scale(0.92); }
+    .yb-chip .yb-gear svg {
+        width: 12px;
+        height: 12px;
+        display: block;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        pointer-events: none;
+    }
+    .yb-row.focus {
+        background: rgba(255,255,255,0.32);
+        box-shadow: inset 0 0 0 1px rgba(255,255,255,0.85);
+    }
+
+    /* ---------- Quick config menu (right-click / long-press on a draft chip) ---------- */
+    .yb-qmenu {
+        position: fixed;
+        width: 168px;
+        background: #fff;
+        color: #1a1a1a;
+        border-radius: 12px;
+        box-shadow: 0 10px 30px rgba(0,0,0,.35);
+        padding: 6px;
+        z-index: 50;
+        font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    }
+    .yb-qmenu .yb-qmenu-title {
+        font-size: 11px;
+        font-weight: 700;
+        color: #6b7b96;
+        padding: 4px 8px 6px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .yb-qmenu button {
+        display: block;
+        width: 100%;
+        text-align: left;
+        border: none;
+        background: transparent;
+        border-radius: 8px;
+        padding: 8px;
+        font-size: 12.5px;
+        color: #1a1a1a;
+        cursor: pointer;
+    }
+    .yb-qmenu button:hover { background: #eef3fc; }
+    .yb-qmenu button:disabled { opacity: .35; cursor: default; background: transparent; }
+    .yb-qmenu button.danger { color: #d93a3a; }
+    .yb-qmenu button.danger:hover { background: #fdecec; }
 </style>
 </head>
 <body>
@@ -478,6 +560,8 @@ const html = `<!DOCTYPE html>
     let ybDrafts = [];
     let ybCreating = false;
     let ybMsgTimer = null;
+    let ybQMenu = null;
+    let ybSuppressChipClick = false;
 
     function ybApi(url, body) {
         const opts = body
@@ -522,10 +606,12 @@ const html = `<!DOCTYPE html>
     function ybChip(dr) {
         var c = document.createElement('div');
         c.className = 'yb-chip' + (dr.active ? ' active' : '');
+        c.dataset.name = dr.name;
         c.tabIndex = 0;
         c.textContent = dr.name;
-        c.title = dr.active ? dr.name + ' (click to rename)' : dr.name;
-        c.addEventListener('click', function(){
+        c.title = (dr.active ? dr.name + ' (click to rename)' : dr.name) + ' · drag to reorder · right-click for options';
+        c.addEventListener('click', function(e){
+            if (ybSuppressChipClick) { ybSuppressChipClick = false; e.stopPropagation(); return; }
             if (dr.active) ybEditChip(c, dr.name);
             else ybSwitchDraft(dr.name);
         });
@@ -536,6 +622,21 @@ const html = `<!DOCTYPE html>
                 else ybSwitchDraft(dr.name);
             }
         });
+        c.addEventListener('contextmenu', function(e){
+            e.preventDefault();
+            e.stopPropagation();
+            ybOpenQMenu(c, dr);
+        });
+        var lpTimer = null;
+        c.addEventListener('touchstart', function(){
+            clearTimeout(lpTimer);
+            lpTimer = setTimeout(function(){
+                ybSuppressChipClick = true;
+                ybOpenQMenu(c, dr);
+            }, 500);
+        }, { passive: true });
+        c.addEventListener('touchmove', function(){ clearTimeout(lpTimer); });
+        c.addEventListener('touchend', function(){ clearTimeout(lpTimer); });
         return c;
     }
 
@@ -545,6 +646,8 @@ const html = `<!DOCTYPE html>
         ybDrafts.forEach(function(dr){ draftsStrip.appendChild(ybChip(dr)); });
         ybCenterActive();
     }
+
+    var YB_GEAR_SVG = '<svg viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>';
 
     function ybEditChip(chip, name) {
         if (chip.classList.contains('edit')) return;
@@ -557,6 +660,12 @@ const html = `<!DOCTYPE html>
         inp.spellcheck = false;
         inp.setAttribute('autocomplete', 'off');
         chip.appendChild(inp);
+        var gear = document.createElement('button');
+        gear.type = 'button';
+        gear.className = 'yb-gear';
+        gear.title = 'Manage this draft';
+        gear.innerHTML = YB_GEAR_SVG;
+        chip.appendChild(gear);
         var done = false;
         function finish(save) {
             if (done) return;
@@ -565,6 +674,15 @@ const html = `<!DOCTYPE html>
             if (save && v && v !== name) ybRenameDraft(name, v);
             else ybRenderStrip();
         }
+        gear.addEventListener('mousedown', function(e){ e.preventDefault(); e.stopPropagation(); });
+        gear.addEventListener('click', function(e){
+            e.preventDefault();
+            e.stopPropagation();
+            if (done) return;
+            done = true;
+            ybRenderStrip();
+            ybOpenManage(name);
+        });
         inp.addEventListener('keydown', function(e){
             if (e.key === 'Enter') { e.preventDefault(); finish(true); }
             else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
@@ -717,6 +835,166 @@ const html = `<!DOCTYPE html>
         return ybApi('/api/drafts').then(function(d){ if (d.__ok) ybRenderDrafts(d); });
     }
 
+    // ---------- Draft order (saved in the user json) ----------
+    function ybSaveOrder() {
+        var order = ybDrafts.map(function(d){ return d.name; });
+        return ybApi('/api/drafts/order', { order: order }).then(function(d){
+            if (!(d.__ok && d.success)) ybMsg((d && d.error) || 'Could not save the draft order');
+        });
+    }
+
+    function ybMoveDraft(name, dir) {
+        var i = -1, k;
+        for (k = 0; k < ybDrafts.length; k++) { if (ybDrafts[k].name === name) { i = k; break; } }
+        if (i === -1) return;
+        var j = i + dir;
+        if (j < 0 || j >= ybDrafts.length) return;
+        var tmp = ybDrafts[i];
+        ybDrafts[i] = ybDrafts[j];
+        ybDrafts[j] = tmp;
+        if (!ybCreating) ybRenderStrip();
+        ybRenderAll();
+        ybMsg('Moved ' + name);
+        ybSaveOrder();
+    }
+
+    // Move the dragged chip inside the strip depending on the pointer position
+    function ybReorderMove(chip, x, y) {
+        if (!chip || !draftsStrip) return;
+        var el = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
+        var target = (el && el.closest) ? el.closest('.yb-chip') : null;
+        if (!target || target === chip || target.classList.contains('edit')) return;
+        var r = target.getBoundingClientRect();
+        if (x < r.left + r.width / 2) {
+            if (target.previousSibling !== chip) draftsStrip.insertBefore(chip, target);
+        } else {
+            if (target.nextSibling !== chip) draftsStrip.insertBefore(chip, target.nextSibling);
+        }
+    }
+
+    // Read the chips order from the strip, update the list and persist it
+    function ybCommitChipOrder() {
+        if (!draftsStrip) return;
+        var names = [];
+        var chips = draftsStrip.querySelectorAll('.yb-chip');
+        for (var i = 0; i < chips.length; i++) {
+            if (chips[i].classList.contains('edit')) continue;
+            if (chips[i].dataset && chips[i].dataset.name) names.push(chips[i].dataset.name);
+        }
+        if (!names.length) return;
+        var map = {};
+        ybDrafts.forEach(function(d){ map[d.name] = d; });
+        var next = [];
+        names.forEach(function(n){
+            if (map[n]) { next.push(map[n]); delete map[n]; }
+        });
+        ybDrafts.forEach(function(d){ if (map[d.name]) next.push(d); });
+        ybDrafts = next;
+        ybRenderStrip();
+        ybRenderAll();
+        ybMsg('Order saved');
+        ybSaveOrder();
+    }
+
+    // ---------- Quick config menu on a draft chip ----------
+    function ybCloseQMenu() {
+        if (ybQMenu && ybQMenu.parentNode) ybQMenu.parentNode.removeChild(ybQMenu);
+        ybQMenu = null;
+    }
+
+    function ybOpenQMenu(chip, dr) {
+        ybCloseQMenu();
+        var menu = document.createElement('div');
+        menu.className = 'yb-qmenu';
+        menu.style.visibility = 'hidden';
+        var title = document.createElement('div');
+        title.className = 'yb-qmenu-title';
+        title.textContent = dr.name;
+        menu.appendChild(title);
+
+        var idx = -1, k;
+        for (k = 0; k < ybDrafts.length; k++) { if (ybDrafts[k].name === dr.name) { idx = k; break; } }
+
+        var defs = [
+            { act: 'left', text: '← Move left' },
+            { act: 'right', text: 'Move right →' },
+            { act: 'rename', text: '✎ Rename' },
+            { act: 'manage', text: '⚙ Manage draft' },
+            { act: 'delete', text: '✕ Delete' }
+        ];
+        defs.forEach(function(def){
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = def.text;
+            b.setAttribute('data-act', def.act);
+            if (def.act === 'left' && idx <= 0) b.disabled = true;
+            if (def.act === 'right' && (idx === -1 || idx >= ybDrafts.length - 1)) b.disabled = true;
+            if (def.act === 'delete') {
+                b.className = 'danger';
+                if (dr.active) {
+                    b.disabled = true;
+                    b.title = 'Switch to another draft to delete this one';
+                }
+            }
+            menu.appendChild(b);
+        });
+
+        document.body.appendChild(menu);
+        ybQMenu = menu;
+
+        var r = chip.getBoundingClientRect();
+        var mw = 168;
+        var mh = menu.offsetHeight || 170;
+        var left = r.left;
+        var top = r.bottom + 4;
+        if (left + mw > window.innerWidth - 6) left = window.innerWidth - mw - 6;
+        if (left < 6) left = 6;
+        if (top + mh > window.innerHeight - 6) top = Math.max(6, r.top - mh - 4);
+        menu.style.left = left + 'px';
+        menu.style.top = top + 'px';
+        menu.style.visibility = '';
+
+        menu.addEventListener('click', function(e){
+            var b = (e.target.closest) ? e.target.closest('button[data-act]') : null;
+            if (!b || b.disabled) return;
+            e.stopPropagation();
+            var act = b.getAttribute('data-act');
+            ybCloseQMenu();
+            if (act === 'left') ybMoveDraft(dr.name, -1);
+            else if (act === 'right') ybMoveDraft(dr.name, 1);
+            else if (act === 'rename') ybEditChip(chip, dr.name);
+            else if (act === 'manage') ybOpenManage(dr.name);
+            else if (act === 'delete') ybDeleteDraft(dr.name);
+        });
+    }
+
+    // ---------- Detailed manage view (opened from the chip edit mode) ----------
+    function ybFocusRow(name) {
+        if (!draftsList) return;
+        var rows = draftsList.querySelectorAll('.yb-row');
+        for (var i = 0; i < rows.length; i++) {
+            var nm = rows[i].querySelector('.yb-row-name');
+            if (nm && nm.textContent === name) {
+                if (rows[i].scrollIntoView) rows[i].scrollIntoView({ block: 'nearest' });
+                rows[i].classList.add('focus');
+                (function(row){
+                    setTimeout(function(){ row.classList.remove('focus'); }, 1800);
+                })(rows[i]);
+                break;
+            }
+        }
+    }
+
+    function ybOpenManage(name) {
+        if (!draftsPanel) return;
+        if (draftsSearch) draftsSearch.value = '';
+        draftsPanel.classList.add('open');
+        ybView('all');
+        var p = ybLoadDrafts();
+        if (p && p.then) p.then(function(){ ybFocusRow(name); });
+        else ybFocusRow(name);
+    }
+
     function ybSwitchDraft(name) {
         if (!name || name === currentDraft) return;
         ybMsg('Switching to ' + name + '...');
@@ -819,20 +1097,43 @@ const html = `<!DOCTYPE html>
     });
     document.addEventListener('keydown', function(e){
         if (e.key === 'Escape' && draftsPanel && draftsPanel.classList.contains('open')) ybHideDrafts();
+        if (e.key === 'Escape' && ybQMenu) ybCloseQMenu();
+    });
+    document.addEventListener('click', function(e){
+        if (ybQMenu && !ybQMenu.contains(e.target)) ybCloseQMenu();
     });
 
-    // Strip: mouse drag-to-scroll + wheel scrolls sideways (touch scrolls natively)
+    // Strip: drag a chip to reorder it (saved per user), drag the background to scroll, wheel scrolls sideways
     if (draftsStrip) {
         var stripDown = false, stripMoved = false, stripX = 0, stripLeft = 0;
+        var dragChip = null, dragActive = false, dragStartX = 0, dragStartY = 0;
         draftsStrip.addEventListener('mousedown', function(e){
-            if (e.button !== 0 || e.target.closest('input')) return;
+            if (e.button !== 0) return;
+            if (e.target.closest('input, button')) return;
             stripDown = true;
             stripMoved = false;
             stripX = e.clientX;
             stripLeft = draftsStrip.scrollLeft;
+            var c = (e.target.closest) ? e.target.closest('.yb-chip') : null;
+            dragChip = (c && !c.classList.contains('edit')) ? c : null;
+            dragActive = false;
+            dragStartX = e.clientX;
+            dragStartY = e.clientY;
         });
         window.addEventListener('mousemove', function(e){
             if (!stripDown) return;
+            if (dragChip) {
+                if (!dragActive) {
+                    if (Math.abs(e.clientX - dragStartX) < 6 && Math.abs(e.clientY - dragStartY) < 6) return;
+                    dragActive = true;
+                    stripMoved = true;
+                    dragChip.classList.add('dragging');
+                    draftsStrip.classList.add('drag');
+                }
+                e.preventDefault();
+                ybReorderMove(dragChip, e.clientX, e.clientY);
+                return;
+            }
             var dx = e.clientX - stripX;
             if (Math.abs(dx) > 4) {
                 stripMoved = true;
@@ -843,6 +1144,14 @@ const html = `<!DOCTYPE html>
         function stripEnd() {
             if (!stripDown) return;
             stripDown = false;
+            if (dragActive && dragChip) {
+                dragChip.classList.remove('dragging');
+                dragChip = null;
+                dragActive = false;
+                ybCommitChipOrder();
+            }
+            dragChip = null;
+            dragActive = false;
             draftsStrip.classList.remove('drag');
             setTimeout(function(){ stripMoved = false; }, 0);
         }
@@ -984,7 +1293,7 @@ const html = `<!DOCTYPE html>
     }
 
     function onDragStart(e) {
-        if (e.target.closest('input, button, #close-icon')) return;
+        if (e.target.closest('input, button, #close-icon, #yb-actions, .yb-pop')) return;
         e.preventDefault();
 
         const point = e.touches ? e.touches[0] : e;
