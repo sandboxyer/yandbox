@@ -408,10 +408,18 @@ const html = `<!DOCTYPE html>
     #yb-drafts-msg.show { opacity: 1; transform: none; }
 
     /* ---------- Chip drag-to-reorder + manage button on the edit chip ---------- */
+    .yb-chip {
+        transition: background 0.15s, color 0.15s, transform 0.2s cubic-bezier(.2,.8,.2,1), box-shadow 0.2s, opacity 0.2s;
+    }
     .yb-chip.dragging {
-        opacity: .85;
-        box-shadow: 0 8px 18px rgba(0,0,0,.3);
-        z-index: 2;
+        transition: box-shadow 0.2s, opacity 0.2s, background 0.15s, color 0.15s;
+        opacity: 1;
+        background: #fff;
+        color: #007BFF;
+        box-shadow: 0 10px 22px rgba(0,0,0,.35);
+        z-index: 5;
+        pointer-events: none;
+        cursor: grabbing;
     }
     .yb-chip.edit {
         display: flex;
@@ -562,6 +570,7 @@ const html = `<!DOCTYPE html>
     let ybMsgTimer = null;
     let ybQMenu = null;
     let ybSuppressChipClick = false;
+    let ybManageFromChip = false;
 
     function ybApi(url, body) {
         const opts = body
@@ -859,17 +868,41 @@ const html = `<!DOCTYPE html>
     }
 
     // Move the dragged chip inside the strip depending on the pointer position
+    var ybLastReorder = 0;
     function ybReorderMove(chip, x, y) {
         if (!chip || !draftsStrip) return;
+        if (Date.now() - ybLastReorder < 140) return;
         var el = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
         var target = (el && el.closest) ? el.closest('.yb-chip') : null;
         if (!target || target === chip || target.classList.contains('edit')) return;
         var r = target.getBoundingClientRect();
+        var ref;
         if (x < r.left + r.width / 2) {
-            if (target.previousSibling !== chip) draftsStrip.insertBefore(chip, target);
+            if (target.previousSibling === chip) return;
+            ref = target;
         } else {
-            if (target.nextSibling !== chip) draftsStrip.insertBefore(chip, target.nextSibling);
+            if (target.nextSibling === chip) return;
+            ref = target.nextSibling;
         }
+        // Soft reorder (FLIP): remember positions, move in the DOM, then slide the chips to the new spots
+        var chips = draftsStrip.querySelectorAll('.yb-chip');
+        var before = [];
+        for (var i = 0; i < chips.length; i++) {
+            if (chips[i] !== chip) before.push({ el: chips[i], rect: chips[i].getBoundingClientRect() });
+        }
+        draftsStrip.insertBefore(chip, ref);
+        ybLastReorder = Date.now();
+        before.forEach(function(b){
+            var n = b.el.getBoundingClientRect();
+            var dx = b.rect.left - n.left;
+            var dy = b.rect.top - n.top;
+            if (!dx && !dy) return;
+            b.el.style.transition = 'none';
+            b.el.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
+            void b.el.offsetWidth;
+            b.el.style.transition = '';
+            b.el.style.transform = '';
+        });
     }
 
     // Read the chips order from the strip, update the list and persist it
@@ -989,6 +1022,7 @@ const html = `<!DOCTYPE html>
         if (!draftsPanel) return;
         if (draftsSearch) draftsSearch.value = '';
         draftsPanel.classList.add('open');
+        ybManageFromChip = true;
         ybView('all');
         var p = ybLoadDrafts();
         if (p && p.then) p.then(function(){ ybFocusRow(name); });
@@ -1086,8 +1120,16 @@ const html = `<!DOCTYPE html>
         else ybShowDrafts('cfg');
     });
     ybOn('yb-cfg-back', 'click', ybHideDrafts);
-    ybOn('yb-open-all', 'click', function(){ ybView('all'); ybRenderAll(); });
-    ybOn('yb-all-back', 'click', function(){ ybView('cfg'); });
+    ybOn('yb-open-all', 'click', function(){ ybManageFromChip = false; ybView('all'); ybRenderAll(); });
+    ybOn('yb-all-back', 'click', function(){
+        if (ybManageFromChip) {
+            // opened from the chip config button: go back to the main chat
+            ybManageFromChip = false;
+            ybHideDrafts();
+        } else {
+            ybView('cfg');
+        }
+    });
     if (draftsSearch) draftsSearch.addEventListener('input', ybRenderAll);
     if (createDraftBtn) createDraftBtn.addEventListener('click', function(){
         ybCreateDraft(newDraftInput ? newDraftInput.value : '');
@@ -1107,6 +1149,15 @@ const html = `<!DOCTYPE html>
     if (draftsStrip) {
         var stripDown = false, stripMoved = false, stripX = 0, stripLeft = 0;
         var dragChip = null, dragActive = false, dragStartX = 0, dragStartY = 0;
+        var dragGrabX = 0, dragGrabY = 0;
+        // The dragged chip follows the pointer (kept inside the strip so it is never clipped)
+        function ybPlaceDragChip(chip, x, y) {
+            var rc = chip.getBoundingClientRect();
+            var sr = draftsStrip.getBoundingClientRect();
+            var left = Math.max(sr.left, Math.min(x - dragGrabX, sr.right - rc.width));
+            var top = Math.max(sr.top, Math.min(y - dragGrabY, sr.bottom - rc.height));
+            chip.style.transform = 'translate(' + (left - rc.left) + 'px,' + (top - rc.top) + 'px) scale(1.06)';
+        }
         draftsStrip.addEventListener('mousedown', function(e){
             if (e.button !== 0) return;
             if (e.target.closest('input, button')) return;
@@ -1127,11 +1178,16 @@ const html = `<!DOCTYPE html>
                     if (Math.abs(e.clientX - dragStartX) < 6 && Math.abs(e.clientY - dragStartY) < 6) return;
                     dragActive = true;
                     stripMoved = true;
+                    var rc0 = dragChip.getBoundingClientRect();
+                    dragGrabX = dragStartX - rc0.left;
+                    dragGrabY = dragStartY - rc0.top;
                     dragChip.classList.add('dragging');
                     draftsStrip.classList.add('drag');
                 }
                 e.preventDefault();
+                dragChip.style.transform = '';
                 ybReorderMove(dragChip, e.clientX, e.clientY);
+                ybPlaceDragChip(dragChip, e.clientX, e.clientY);
                 return;
             }
             var dx = e.clientX - stripX;
@@ -1145,10 +1201,13 @@ const html = `<!DOCTYPE html>
             if (!stripDown) return;
             stripDown = false;
             if (dragActive && dragChip) {
-                dragChip.classList.remove('dragging');
+                var dropped = dragChip;
+                dropped.classList.remove('dragging');
+                dropped.style.transform = '';
                 dragChip = null;
                 dragActive = false;
-                ybCommitChipOrder();
+                // let the chip settle softly into its slot before the strip is rebuilt
+                setTimeout(function(){ ybCommitChipOrder(); }, 230);
             }
             dragChip = null;
             dragActive = false;
