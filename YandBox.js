@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 import { mkdirSync, openSync, closeSync, statSync, readdirSync, rmSync } from 'fs';
 import { renameSync } from 'fs';
 import crypto from 'crypto';
+import { fsyncSync, copyFileSync } from 'fs';
 
 // ============ GLOBAL CONFIG, INSTANCES AND LOCKS ============
 // Keys / configurations are GLOBAL (one file shared by every instance).
@@ -35,24 +36,44 @@ const APP = {
     startInMenu: true
 };
 
+// Global config lives in the main database. Each load returns a private copy, and a write applies
+// only what changed in that copy, so concurrent edits (terminal, server, other processes) are kept
+const CONFIG_BASE = new WeakMap();
+
 function loadGlobalSaved() {
     try {
-        if (existsSync(GLOBAL_CONFIG_PATH)) {
-            return JSON.parse(readFileSync(GLOBAL_CONFIG_PATH, 'utf8'));
-        }
+        const saved = structuredClone(mainDb.load().config);
+        CONFIG_BASE.set(saved, structuredClone(saved));
+        return saved;
     } catch (err) {}
     return {};
 }
 
+function mergeChanges(target, base, next, depth) {
+    let changed = false;
+    for (const key of new Set([...Object.keys(base), ...Object.keys(next)])) {
+        const before = JSON.stringify(base[key]);
+        const after = JSON.stringify(next[key]);
+        if (before === after) continue;
+        if (after === undefined) delete target[key];
+        else if (depth === 0 && key === 'configs' && isPlainObject(base[key]) && isPlainObject(next[key]) && isPlainObject(target[key])) {
+            mergeChanges(target[key], base[key], next[key], 1);
+        } else target[key] = JSON.parse(after);
+        changed = true;
+    }
+    return changed;
+}
+
 function writeGlobalSaved(saved) {
-    mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
-    writeFileSync(GLOBAL_CONFIG_PATH, JSON.stringify(saved, null, 2), { mode: 0o600 });
+    const base = CONFIG_BASE.get(saved) || {};
+    mainDb.txSync(db => mergeChanges(db.config, base, saved, 0) ? true : DB_SKIP);
+    CONFIG_BASE.set(saved, structuredClone(saved));
 }
 
 // One-time import of the old per-folder yandbox-config.json (keys/configs) into the global file
 function migrateLegacyConfig() {
     mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
-    if (existsSync(GLOBAL_CONFIG_PATH)) return;
+    if (existsSync(GLOBAL_CONFIG_PATH) || existsSync(MAIN_DB_PATH)) return;
     const candidates = [
         path.join(INSTANCES_ROOT, 'yandbox-config.json'),
         path.join(APP_DIR, 'yandbox-config.json')
@@ -69,7 +90,7 @@ function migrateLegacyConfig() {
                 generationMode: old.generationMode,
                 allowedDomains: old.allowedDomains
             });
-            console.log('\x1b[32m✓ Existing configuration imported to ' + GLOBAL_CONFIG_PATH + '\x1b[0m');
+            console.log('\x1b[32m✓ Existing configuration imported to ' + MAIN_DB_PATH + '\x1b[0m');
             return;
         } catch (err) {}
     }
@@ -194,32 +215,497 @@ function listInstances() {
     return names.sort();
 }
 
-// ============ GLOBAL AUTH (users saved in ONE json at system level) ============
-const USERS_PATH = path.join(GLOBAL_DIR, 'yandbox-users.json');
+// ============ GLOBAL DATABASE ENGINE (main db + per-user databases) ============
+const USERS_PATH = path.join(GLOBAL_DIR, 'yandbox-users.json'); // old file, imported once
 const SESSION_COOKIE = 'yb_session';
 const SESSION_TTL = 30 * 24 * 3600 * 1000;
 const AUTH_FAILS = new Map();
 
-// Returns { users, sessions }. A missing file is an empty db; a corrupt file THROWS (never overwritten by mistake)
-function loadUsersDb() {
-    if (!existsSync(USERS_PATH)) return { users: [], sessions: {} };
-    const db = JSON.parse(readFileSync(USERS_PATH, 'utf8'));
-    return {
-        users: Array.isArray(db.users) ? db.users : [],
-        sessions: db.sessions && typeof db.sessions === 'object' ? db.sessions : {}
-    };
+const DB_ROOT = path.join(GLOBAL_DIR, 'db');
+const MAIN_DB_PATH = path.join(DB_ROOT, 'main.json');
+const USER_DB_ROOT = path.join(DB_ROOT, 'users');
+const DB_SKIP = Symbol('skip');
+const DB_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+const DB_STATS = { hits: 0, reads: 0, commits: 0, ops: 0, waits: 0, ms: [] };
+
+class JsonDb {
+    constructor(file, { init, normalize }) {
+        this.file = file;
+        this.lockPath = file + '.lock';
+        this.backupDir = path.join(path.dirname(file), 'backups');
+        this.base = path.basename(file, '.json');
+        this.init = init;
+        this.normalize = normalize;
+        this.cache = null;
+        this.sig = null;
+        this.queue = [];
+        this.scheduled = false;
+        this.token = null;
+        this.lastAuto = 0;
+    }
+
+    _signature() {
+        try {
+            const s = statSync(this.file);
+            return s.ino + ':' + s.mtimeMs + ':' + s.size;
+        } catch (err) {
+            if (err.code === 'ENOENT') return null;
+            throw err;
+        }
+    }
+
+    _forget() {
+        this.cache = null;
+        this.sig = null;
+    }
+
+    _parse(sig) {
+        const data = this.normalize(JSON.parse(readFileSync(this.file, 'utf8')));
+        this.cache = data;
+        this.sig = sig;
+        DB_STATS.reads++;
+        return data;
+    }
+
+    // Lock-free read (writes are atomic renames). The result is shared: never mutate it outside tx/txSync
+    load() {
+        const sig = this._signature();
+        if (sig !== null) {
+            if (sig !== this.sig) return this._parse(sig);
+            DB_STATS.hits++;
+            return this.cache;
+        }
+        this._lockSync();
+        try { return this._read(); } finally { this._unlock(); }
+    }
+
+    // Only called while holding the lock
+    _read() {
+        const sig = this._signature();
+        if (sig === null) {
+            const data = this.normalize(this.init());
+            this._write(data);
+            return data;
+        }
+        return sig === this.sig ? this.cache : this._parse(sig);
+    }
+
+    _tryLock() {
+        const token = process.pid + ':' + crypto.randomBytes(6).toString('hex');
+        try {
+            writeFileSync(this.lockPath, token, { flag: 'wx', mode: 0o600 });
+            this.token = token;
+            return true;
+        } catch (err) {
+            if (err.code === 'ENOENT') mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
+            else if (err.code === 'EEXIST') this._breakStale();
+            else throw err;
+            return false;
+        }
+    }
+
+    // A lock is stale when its owner died (or after 30s). Only the holder of the ".break" guard may remove it
+    _breakStale() {
+        const isStale = () => {
+            try {
+                const age = Date.now() - statSync(this.lockPath).mtimeMs;
+                const pid = parseInt(readFileSync(this.lockPath, 'utf8'), 10);
+                return pid ? (!isPidAlive(pid) || age > 30000) : age > 2000;
+            } catch (err) {
+                return false;
+            }
+        };
+        if (!isStale()) return;
+        const guard = this.lockPath + '.break';
+        try {
+            mkdirSync(guard);
+        } catch (err) {
+            try { if (Date.now() - statSync(guard).mtimeMs > 5000) rmSync(guard, { recursive: true, force: true }); } catch (e) {}
+            return;
+        }
+        try {
+            if (isStale()) unlinkSync(this.lockPath);
+        } catch (err) {
+        } finally {
+            rmSync(guard, { recursive: true, force: true });
+        }
+    }
+
+    _lockSync() {
+        const end = Date.now() + 10000;
+        for (let delay = 1; !this._tryLock(); delay = Math.min(delay * 2, 20)) {
+            if (Date.now() > end) throw new Error('Database is locked: ' + this.lockPath);
+            DB_STATS.waits++;
+            Atomics.wait(DB_SLEEP, 0, 0, delay);
+        }
+    }
+
+    async _lockAsync() {
+        const end = Date.now() + 10000;
+        for (let delay = 1; !this._tryLock(); delay = Math.min(delay * 2, 20)) {
+            if (Date.now() > end) throw new Error('Database is locked: ' + this.lockPath);
+            DB_STATS.waits++;
+            await new Promise(r => setTimeout(r, delay + Math.random() * delay));
+        }
+    }
+
+    _ownsLock() {
+        try { return readFileSync(this.lockPath, 'utf8') === this.token; } catch (err) { return false; }
+    }
+
+    _unlock() {
+        if (this._ownsLock()) {
+            try { unlinkSync(this.lockPath); } catch (err) {}
+        }
+    }
+
+    // Crash safe: temp file + fsync + atomic rename
+    _write(data) {
+        data.meta.revision = (data.meta.revision || 0) + 1;
+        data.meta.updatedAt = new Date().toISOString();
+        const tmp = this.file + '.' + process.pid + '.tmp';
+        const fd = openSync(tmp, 'w', 0o600);
+        try {
+            writeFileSync(fd, JSON.stringify(data));
+            fsyncSync(fd);
+        } finally {
+            closeSync(fd);
+        }
+        if (!this._ownsLock()) throw new Error('Database lock lost, write aborted');
+        try { this._autoBackup(); } catch (err) {}
+        renameSync(tmp, this.file);
+        try {
+            const dir = openSync(path.dirname(this.file), 'r');
+            try { fsyncSync(dir); } finally { closeSync(dir); }
+        } catch (err) {}
+        this.cache = data;
+        this.sig = this._signature();
+    }
+
+    _apply(ops) {
+        const started = Date.now();
+        let data = this._read();
+        const done = [];
+        for (const op of ops) {
+            try {
+                op.result = op.fn(data);
+                done.push(op);
+            } catch (err) {
+                // discard partial changes of the failed operation and replay the good ones
+                op.error = err;
+                this._forget();
+                data = this._read();
+                for (const d of done) d.result = d.fn(data);
+            }
+        }
+        if (done.some(d => d.result !== DB_SKIP)) {
+            this._write(data);
+            DB_STATS.commits++;
+            DB_STATS.ops += done.length;
+            DB_STATS.ms.push(Date.now() - started);
+            if (DB_STATS.ms.length > 40) DB_STATS.ms.shift();
+        }
+    }
+
+    txSync(fn) {
+        const op = { fn };
+        this._lockSync();
+        try {
+            this._apply([op]);
+        } catch (err) {
+            this._forget();
+            throw err;
+        } finally {
+            this._unlock();
+        }
+        if (op.error) throw op.error;
+        return op.result;
+    }
+
+    // Group commit: all operations queued at the same time share ONE lock and ONE disk write
+    tx(fn) {
+        return new Promise((resolve, reject) => {
+            this.queue.push({ fn, resolve, reject });
+            if (!this.scheduled) {
+                this.scheduled = true;
+                setImmediate(() => this._flush());
+            }
+        });
+    }
+
+    async _flush() {
+        let ops = [];
+        let locked = false;
+        try {
+            await this._lockAsync();
+            locked = true;
+            ops = this.queue.splice(0);
+            this._apply(ops);
+            ops.forEach(op => (op.error ? op.reject(op.error) : op.resolve(op.result)));
+        } catch (err) {
+            this._forget();
+            (locked ? ops : this.queue.splice(0)).forEach(op => op.reject(err));
+        } finally {
+            if (locked) this._unlock();
+            if (this.queue.length) setImmediate(() => this._flush());
+            else this.scheduled = false;
+        }
+    }
+
+    listBackups() {
+        try {
+            return readdirSync(this.backupDir).filter(f => f.startsWith(this.base + '.') && f.endsWith('.json')).sort().reverse();
+        } catch (err) {
+            return [];
+        }
+    }
+
+    backup(label) {
+        if (!existsSync(this.file)) return null;
+        mkdirSync(this.backupDir, { recursive: true, mode: 0o700 });
+        const name = this.base + '.' + new Date().toISOString().replace(/[:.]/g, '-') + '.' + label + '.json';
+        copyFileSync(this.file, path.join(this.backupDir, name));
+        return name;
+    }
+
+    // At most one automatic snapshot every 10 minutes, the last 10 are kept
+    _autoBackup() {
+        if (!existsSync(this.file) || Date.now() - this.lastAuto < 600000) return;
+        this.lastAuto = Date.now();
+        const autos = () => this.listBackups().filter(f => f.endsWith('.auto.json'));
+        const newest = autos()[0];
+        if (newest && Date.now() - statSync(path.join(this.backupDir, newest)).mtimeMs < 600000) return;
+        this.backup('auto');
+        autos().slice(10).forEach(f => unlinkSync(path.join(this.backupDir, f)));
+    }
+
+    restore(name, patch) {
+        const data = this.normalize(JSON.parse(readFileSync(path.join(this.backupDir, path.basename(name)), 'utf8')));
+        if (patch) patch(data);
+        this._lockSync();
+        try {
+            this.backup('pre-restore');
+            this._write(data);
+        } finally {
+            this._unlock();
+        }
+    }
 }
 
-function saveUsersDb(db) {
-    mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
-    const tmp = USERS_PATH + '.' + process.pid + '.tmp';
-    writeFileSync(tmp, JSON.stringify(db, null, 2), { mode: 0o600 });
-    renameSync(tmp, USERS_PATH);
+function isPlainObject(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+// ---------- Main database: users, sessions, global config and general data ----------
+function normalizeMainDb(db) {
+    if (!isPlainObject(db)) throw new Error('Invalid main database');
+    if (!isPlainObject(db.meta)) db.meta = { createdAt: new Date().toISOString() };
+    if (!Array.isArray(db.users)) db.users = [];
+    for (const key of ['sessions', 'config', 'data']) {
+        if (!isPlainObject(db[key])) db[key] = {};
+    }
+    return db;
+}
+
+const mainDb = new JsonDb(MAIN_DB_PATH, {
+    normalize: normalizeMainDb,
+    // first run: import the old users / config files (they are left untouched)
+    init: () => {
+        const old = existsSync(USERS_PATH) ? JSON.parse(readFileSync(USERS_PATH, 'utf8')) : {};
+        let config = {};
+        try {
+            if (existsSync(GLOBAL_CONFIG_PATH)) config = JSON.parse(readFileSync(GLOBAL_CONFIG_PATH, 'utf8'));
+        } catch (err) {}
+        return { users: old.users, sessions: old.sessions, config };
+    }
+});
+
+let USER_INDEX = { db: null, revision: 0, byId: new Map(), byEmail: new Map() };
+
+// O(1) user lookups, rebuilt only when the database changes
+function userIndex() {
+    const db = mainDb.load();
+    if (USER_INDEX.db !== db || USER_INDEX.revision !== db.meta.revision) {
+        USER_INDEX = {
+            db,
+            revision: db.meta.revision,
+            byId: new Map(db.users.map(u => [u.id, u])),
+            byEmail: new Map(db.users.map(u => [u.email, u]))
+        };
+    }
+    return USER_INDEX;
+}
+
+// ---------- Per-user databases (none is created automatically) ----------
+const DB_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
+const DB_RESERVED_FIELDS = ['id', 'createdAt', 'updatedAt'];
+const DB_TYPES = {
+    string: v => typeof v === 'string',
+    number: v => Number.isFinite(v),
+    boolean: v => typeof v === 'boolean',
+    date: v => typeof v === 'string' && !Number.isNaN(Date.parse(v)),
+    json: v => v !== undefined
+};
+const USER_DBS = new Map();
+
+function checkDbName(name) {
+    if (!DB_NAME_RE.test(name) || name in Object.prototype) {
+        throw new Error('Invalid name "' + name + '" (start with a letter; letters, numbers, "-" and "_")');
+    }
+    return name;
+}
+
+function userDbPath(userId, name) {
+    if (!/^[A-Za-z0-9-]+$/.test(userId)) throw new Error('Invalid user id');
+    return path.join(USER_DB_ROOT, userId, checkDbName(name) + '.json');
+}
+
+function normalizeUserDb(db) {
+    if (!isPlainObject(db) || !isPlainObject(db.meta) || !isPlainObject(db.models)) throw new Error('Invalid user database');
+    return db;
+}
+
+function openUserDb(userId, name) {
+    const file = userDbPath(userId, name);
+    if (!USER_DBS.has(file)) {
+        USER_DBS.set(file, new JsonDb(file, {
+            normalize: normalizeUserDb,
+            init: () => { throw new Error('Database not found'); }
+        }));
+    }
+    return USER_DBS.get(file);
+}
+
+function createUserDb(userId, name) {
+    if (!userIndex().byId.has(userId)) throw new Error('User not found');
+    const file = userDbPath(userId, name);
+    if (existsSync(file)) throw new Error('Database already exists');
+    new JsonDb(file, {
+        normalize: normalizeUserDb,
+        init: () => ({ meta: { name, ownerId: userId, createdAt: new Date().toISOString() }, models: {} })
+    }).load();
+}
+
+function deleteUserDb(userId, name) {
+    const db = openUserDb(userId, name);
+    db._lockSync();
+    try {
+        db.backup('deleted');
+        unlinkSync(db.file);
+        db._forget();
+    } finally {
+        db._unlock();
+    }
+}
+
+function listUserDbs() {
+    const out = [];
+    let owners = [];
+    try { owners = readdirSync(USER_DB_ROOT); } catch (err) {}
+    for (const userId of owners) {
+        let files = [];
+        try { files = readdirSync(path.join(USER_DB_ROOT, userId)); } catch (err) {}
+        for (const f of files) {
+            const name = f.slice(0, -5);
+            if (f.endsWith('.json') && DB_NAME_RE.test(name)) out.push({ userId, name });
+        }
+    }
+    return out;
+}
+
+// "title:string!, slug:string!*, views:number"   (! = required, * = unique)
+function parseModelFields(spec) {
+    const fields = {};
+    for (const part of String(spec).split(',').map(s => s.trim()).filter(Boolean)) {
+        const m = /^([^:]+):(string|number|boolean|date|json)([!*]*)$/.exec(part);
+        if (!m) throw new Error('Invalid field "' + part + '" (name:type, types: ' + Object.keys(DB_TYPES).join(' ') + ')');
+        const name = checkDbName(m[1].trim());
+        if (DB_RESERVED_FIELDS.includes(name)) throw new Error('"' + name + '" is automatic');
+        fields[name] = { type: m[2], required: m[3].includes('!'), unique: m[3].includes('*') };
+    }
+    if (!Object.keys(fields).length) throw new Error('At least one field is required');
+    return fields;
+}
+
+function getModel(db, model) {
+    if (!Object.hasOwn(db.models, model)) throw new Error('Model not found');
+    return db.models[model];
+}
+
+function validateRecord(model, record, selfId) {
+    for (const key of Object.keys(record)) {
+        if (!Object.hasOwn(model.fields, key) && !DB_RESERVED_FIELDS.includes(key)) throw new Error('Unknown field "' + key + '"');
+    }
+    for (const [key, rule] of Object.entries(model.fields)) {
+        const value = record[key];
+        if (value === undefined || value === null) {
+            if (rule.required) throw new Error('Field "' + key + '" is required');
+            continue;
+        }
+        if (!DB_TYPES[rule.type](value)) throw new Error('Field "' + key + '" must be ' + rule.type);
+        if (rule.unique) {
+            const text = JSON.stringify(value);
+            if (model.records.some(r => r.id !== selfId && JSON.stringify(r[key]) === text)) {
+                throw new Error('Field "' + key + '" must be unique');
+            }
+        }
+    }
+}
+
+function defineModel(userId, name, model, spec) {
+    const fields = parseModelFields(spec);
+    checkDbName(model);
+    return openUserDb(userId, name).tx(db => {
+        if (Object.hasOwn(db.models, model)) throw new Error('Model already exists');
+        db.models[model] = { fields, records: [] };
+    });
+}
+
+function dropModel(userId, name, model) {
+    return openUserDb(userId, name).tx(db => {
+        getModel(db, model);
+        delete db.models[model];
+    });
+}
+
+// id null = insert, otherwise update (merge)
+function saveRecord(userId, name, model, id, input) {
+    if (!isPlainObject(input)) throw new Error('The record must be a JSON object');
+    const values = JSON.parse(JSON.stringify(input));
+    DB_RESERVED_FIELDS.forEach(k => delete values[k]);
+    const newId = crypto.randomUUID();
+    return openUserDb(userId, name).tx(db => {
+        const m = getModel(db, model);
+        const now = new Date().toISOString();
+        const at = id ? m.records.findIndex(r => r.id === id) : -1;
+        if (id && at === -1) throw new Error('Record not found');
+        const record = id ? { ...m.records[at], ...values, updatedAt: now } : { id: newId, ...values, createdAt: now, updatedAt: now };
+        validateRecord(m, record, record.id);
+        if (id) m.records[at] = record;
+        else m.records.push(record);
+        return record.id;
+    });
+}
+
+function removeRecord(userId, name, model, id) {
+    return openUserDb(userId, name).tx(db => {
+        const m = getModel(db, model);
+        m.records = m.records.filter(r => r.id !== id);
+    });
+}
+
+// ============ GLOBAL AUTH ============
+// Read-only view of the main database (all changes go through mainDb.tx / mainDb.txSync)
+function loadUsersDb() {
+    return mainDb.load();
 }
 
 function sha(s) {
     return crypto.createHash('sha256').update(String(s)).digest('hex');
 }
+
+const scryptAsync = (pw, salt) => new Promise((resolve, reject) =>
+    crypto.scrypt(String(pw), salt, 64, (err, h) => (err ? reject(err) : resolve(h))));
 
 function hashPassword(pw, salt) {
     salt = salt || crypto.randomBytes(16).toString('hex');
@@ -230,6 +716,22 @@ function verifyPassword(pw, user) {
     try {
         const h = crypto.scryptSync(String(pw), user.salt, 64);
         const b = Buffer.from(user.hash, 'hex');
+        return b.length === h.length && crypto.timingSafeEqual(h, b);
+    } catch (err) {
+        return false;
+    }
+}
+
+// Same as hashPassword / verifyPassword, without blocking the server while hashing
+async function hashPasswordAsync(pw) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    return { salt, hash: (await scryptAsync(pw, salt)).toString('hex') };
+}
+
+async function verifyPasswordAsync(pw, user) {
+    try {
+        const h = await scryptAsync(pw, user ? user.salt : '00000000000000000000000000000000');
+        const b = Buffer.from(user ? user.hash : '', 'hex');
         return b.length === h.length && crypto.timingSafeEqual(h, b);
     } catch (err) {
         return false;
@@ -285,7 +787,7 @@ function getSessionUser(req) {
         const db = loadUsersDb();
         const s = db.sessions[sha(token)];
         if (!s || s.expires < Date.now()) return null;
-        const u = db.users.find(x => x.id === s.userId);
+        const u = userIndex().byId.get(s.userId);
         return u ? { id: u.id, email: u.email } : null;
     } catch (err) {
         return null;
@@ -341,23 +843,20 @@ function handleAuthApi(req, res, pathname) {
     }
 
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
-        try {
-            const token = parseCookies(req)[SESSION_COOKIE];
-            if (token) {
-                const db = loadUsersDb();
-                if (db.sessions[sha(token)]) {
-                    delete db.sessions[sha(token)];
-                    saveUsersDb(db);
-                }
-            }
-        } catch (err) {}
-        sendJson(res, 200, { success: true }, { 'Set-Cookie': clearSessionCookie() });
+        const done = () => sendJson(res, 200, { success: true }, { 'Set-Cookie': clearSessionCookie() });
+        const token = parseCookies(req)[SESSION_COOKIE];
+        if (!token) done();
+        else mainDb.tx(db => {
+            if (!db.sessions[sha(token)]) return DB_SKIP;
+            delete db.sessions[sha(token)];
+        }).then(done, done);
         return true;
     }
 
     if (pathname === '/api/auth/register' && req.method === 'POST') {
-        readJsonBody(req, (err, b) => {
+        readJsonBody(req, async (err, b) => {
             if (err) return sendJson(res, 400, { error: err.message });
+            b = b || {};
             const key = ip + '|register';
             if (rateBlocked(key)) return sendJson(res, 429, { error: 'Too many attempts. Try again in a few minutes.' });
             const email = normalizeEmail(b.email);
@@ -368,17 +867,20 @@ function handleAuthApi(req, res, pathname) {
             if (pe) { rateFail(key); return sendJson(res, 400, { error: pe }); }
             if (pw !== pw2) { rateFail(key); return sendJson(res, 400, { error: 'Passwords do not match' }); }
             try {
-                const db = loadUsersDb();
-                if (db.users.some(u => u.email === email)) {
+                const taken = () => {
                     rateFail(key);
-                    return sendJson(res, 409, { error: 'This email is already registered' });
-                }
-                const { salt, hash } = hashPassword(pw);
-                const now = new Date().toISOString();
-                const user = { id: crypto.randomUUID(), email, salt, hash, createdAt: now, lastLoginAt: now };
-                db.users.push(user);
-                const token = createSession(db, user.id);
-                saveUsersDb(db);
+                    sendJson(res, 409, { error: 'This email is already registered' });
+                };
+                if (userIndex().byEmail.has(email)) return taken();
+                const { salt, hash } = await hashPasswordAsync(pw);
+                const token = await mainDb.tx(db => {
+                    if (db.users.some(u => u.email === email)) return null;
+                    const now = new Date().toISOString();
+                    const user = { id: crypto.randomUUID(), email, salt, hash, createdAt: now, lastLoginAt: now };
+                    db.users.push(user);
+                    return createSession(db, user.id);
+                });
+                if (!token) return taken();
                 sendJson(res, 200, { success: true, user: { email } }, { 'Set-Cookie': sessionCookie(token) });
             } catch (e) {
                 sendJson(res, 500, { error: 'Could not save the user' });
@@ -388,24 +890,27 @@ function handleAuthApi(req, res, pathname) {
     }
 
     if (pathname === '/api/auth/login' && req.method === 'POST') {
-        readJsonBody(req, (err, b) => {
+        readJsonBody(req, async (err, b) => {
             if (err) return sendJson(res, 400, { error: err.message });
+            b = b || {};
             const email = normalizeEmail(b.email);
             const pw = typeof b.password === 'string' ? b.password : '';
             const key = ip + '|login|' + (email || '');
             if (rateBlocked(key)) return sendJson(res, 429, { error: 'Too many attempts. Try again in a few minutes.' });
             try {
-                const db = loadUsersDb();
-                const user = email ? db.users.find(u => u.email === email) : null;
-                const ok = user ? verifyPassword(pw, user) : (hashPassword(pw, '00000000000000000000000000000000'), false);
-                if (!ok) {
-                    rateFail(key);
-                    return sendJson(res, 401, { error: 'Invalid email or password' });
-                }
+                const user = email ? userIndex().byEmail.get(email) : null;
+                const invalid = () => sendJson(res, 401, { error: 'Invalid email or password' });
+                rateFail(key); // counted before hashing so parallel guesses cannot pass the limit
+                if (!await verifyPasswordAsync(pw, user)) return invalid();
+                const checkedHash = user.hash;
+                const token = await mainDb.tx(db => {
+                    const current = db.users.find(u => u.id === user.id);
+                    if (!current || current.hash !== checkedHash) return null;
+                    current.lastLoginAt = new Date().toISOString();
+                    return createSession(db, current.id);
+                });
+                if (!token) return invalid();
                 AUTH_FAILS.delete(key);
-                user.lastLoginAt = new Date().toISOString();
-                const token = createSession(db, user.id);
-                saveUsersDb(db);
                 sendJson(res, 200, { success: true, user: { email: user.email } }, { 'Set-Cookie': sessionCookie(token) });
             } catch (e) {
                 sendJson(res, 500, { error: 'Could not read the users' });
@@ -1441,8 +1946,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 // per-user saved draft order (users json); unknown drafts go last
                 try {
                     const u = getSessionUser(req);
-                    const db = u ? loadUsersDb() : null;
-                    const rec = db ? db.users.find(x => x.id === u.id) : null;
+                    const rec = u ? userIndex().byId.get(u.id) : null;
                     if (rec && Array.isArray(rec.draftOrder) && rec.draftOrder.length) {
                         const rank = {};
                         rec.draftOrder.forEach((n, i) => { rank[n] = i; });
@@ -1519,7 +2023,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
             // Save the draft order of the logged user (draft chips reordering in the chat widget)
             if (pathname === '/api/drafts/order' && req.method === 'POST') {
-                readJsonBody(req, (err, b) => {
+                readJsonBody(req, async (err, b) => {
                     if (err) return sendJson(res, 400, { error: err.message });
                     try {
                         const u = getSessionUser(req);
@@ -1531,11 +2035,12 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                             if (names.includes(name) && !order.includes(name)) order.push(name);
                         });
                         names.forEach(n => { if (!order.includes(n)) order.push(n); });
-                        const db = loadUsersDb();
-                        const rec = db.users.find(x => x.id === u.id);
-                        if (!rec) return sendJson(res, 404, { error: 'User not found' });
-                        rec.draftOrder = order;
-                        saveUsersDb(db);
+                        const saved = await mainDb.tx(db => {
+                            const rec = db.users.find(x => x.id === u.id);
+                            if (!rec) return DB_SKIP;
+                            rec.draftOrder = order;
+                        });
+                        if (saved === DB_SKIP) return sendJson(res, 404, { error: 'User not found' });
                         sendJson(res, 200, { success: true, order });
                     } catch (e) {
                         sendJson(res, 500, { error: e.message });
@@ -2694,18 +3199,19 @@ function renameDraft(from, to) {
         }
         // keep the renamed draft in the same position of every user's saved order
         try {
-            const db = loadUsersDb();
-            let changed = false;
-            db.users.forEach(u => {
-                if (Array.isArray(u.draftOrder)) {
-                    const i = u.draftOrder.indexOf(from);
-                    if (i !== -1) {
-                        u.draftOrder[i] = to;
-                        changed = true;
+            mainDb.txSync(db => {
+                let changed = false;
+                db.users.forEach(u => {
+                    if (Array.isArray(u.draftOrder)) {
+                        const i = u.draftOrder.indexOf(from);
+                        if (i !== -1) {
+                            u.draftOrder[i] = to;
+                            changed = true;
+                        }
                     }
-                }
+                });
+                return changed ? true : DB_SKIP;
             });
-            if (changed) saveUsersDb(db);
         } catch (err) {}
         return { ok: true };
     } catch (err) {
@@ -2995,7 +3501,7 @@ async function menuScreen() {
 }
 
 // ============ TERMINAL ADMIN DASHBOARD (real time: cost, users, configs, instances) ============
-const DB_TABS = ['Overview', 'Users', 'Configs', 'Drafts', 'Costs'];
+const DB_TABS = ['Overview', 'Users', 'Configs', 'Drafts', 'Costs', 'Database'];
 const DB_STATE = { tab: null, exitHook: false, userCursor: 0, userFilter: '', userDetail: null };
 const DB_INST_CACHE = { at: 0, list: [] };
 
@@ -3082,6 +3588,332 @@ function dbInstances() {
     );
 }
 
+// ---------- Admin tab "Database": browse, model, manage, backup / restore ----------
+const DBM = { path: [], cursor: [0, 0, 0], model: false, scroll: 0 };
+const MAIN_MODELS = {
+    users: ['id:string!*', 'email:string!*', 'salt:secret!', 'hash:secret!', 'createdAt:date', 'lastLoginAt:date', 'draftOrder:json'],
+    sessions: ['key:sha256(token)!*', 'userId -> users.id', 'created:date', 'expires:number'],
+    config: ['configs:json', 'activeConfig:string', 'activeDraft:string', 'domain:string'],
+    data: ['key:string!*', 'value:json']
+};
+
+function dbmHide(key, value) {
+    return /^(hash|salt|token|serverToken|password)$/i.test(key) && value ? '••••••' : value;
+}
+
+function dbmOpen(entry) {
+    return entry.main ? mainDb : openUserDb(entry.userId, entry.name);
+}
+
+function dbmDatabases() {
+    const users = userIndex().byId;
+    return [{ main: true, name: 'main' }].concat(listUserDbs().map(d => {
+        const owner = users.get(d.userId);
+        return { ...d, owner: owner ? owner.email : '(deleted user)' };
+    }));
+}
+
+// Every collection of a database as [{ name, rows: [[key, record]] }]
+function dbmCollections(entry) {
+    const db = dbmOpen(entry).load();
+    if (!entry.main) {
+        return Object.keys(db.models).map(name => ({ name, rows: db.models[name].records.map(r => [r.id, r]) }));
+    }
+    return [
+        { name: 'users', rows: db.users.map(u => [u.id, u]) },
+        { name: 'sessions', rows: Object.entries(db.sessions) },
+        { name: 'config', rows: Object.entries(db.config) },
+        { name: 'data', rows: Object.entries(db.data) }
+    ];
+}
+
+function dbmItems() {
+    const level = DBM.path.length;
+    if (level === 0) {
+        return dbmDatabases().map(d => {
+            let size = 0;
+            try { size = statSync(dbmOpen(d).file).size; } catch (err) {}
+            return { value: d, text: clip(d.name, 20).padEnd(21) + clip(d.main ? 'system' : d.owner, 30).padEnd(31) + (size / 1024).toFixed(1) + ' KB' };
+        });
+    }
+    const collections = dbmCollections(DBM.path[0]);
+    if (level === 1) {
+        const max = Math.max(1, ...collections.map(c => c.rows.length));
+        return collections.map(c => ({
+            value: c.name,
+            text: clip(c.name, 20).padEnd(21) + String(c.rows.length).padStart(7) + '  ' + '█'.repeat(Math.round(c.rows.length / max * 30))
+        }));
+    }
+    const found = collections.find(c => c.name === DBM.path[1]);
+    return (found ? found.rows : []).map(([key, record]) => ({
+        value: key,
+        text: clip(key, 14).padEnd(15) + clip(JSON.stringify(record, dbmHide) || '', 52)
+    }));
+}
+
+function dbmRecord() {
+    const found = dbmCollections(DBM.path[0]).find(c => c.name === DBM.path[1]);
+    const row = found && found.rows.find(r => r[0] === DBM.path[2]);
+    return row ? row[1] : undefined;
+}
+
+function dbmModelLines(entry) {
+    const L = ['\x1b[1m' + entry.name + '\x1b[0m'];
+    const db = dbmOpen(entry).load();
+    const names = entry.main ? Object.keys(MAIN_MODELS) : Object.keys(db.models);
+    if (!names.length) L.push(dbG('└─ empty database - open it and press a to create a model'));
+    names.forEach((n, i) => {
+        const last = i === names.length - 1;
+        const fields = entry.main ? MAIN_MODELS[n] : Object.entries(db.models[n].fields)
+            .map(([f, r]) => f + ':' + r.type + (r.required ? '!' : '') + (r.unique ? '*' : ''));
+        L.push((last ? '└─ ' : '├─ ') + '\x1b[33m' + n + '\x1b[0m');
+        fields.forEach((f, j) => L.push((last ? '   ' : '│  ') + dbG(j === fields.length - 1 ? '└ ' : '├ ') + f));
+    });
+    if (entry.main) {
+        L.push('', dbG('RELATIONS'));
+        L.push('users 1 ──< N sessions    ' + dbG('(sessions.userId)'));
+        L.push('users 1 ──< N databases   ' + dbG('(db/users/<userId>/<name>.json)'));
+    }
+    L.push(dbG('! required   * unique'));
+    return L;
+}
+
+function dbmScrolled(lines, room) {
+    DBM.scroll = Math.max(0, Math.min(DBM.scroll, lines.length - room));
+    return lines.slice(DBM.scroll, DBM.scroll + room);
+}
+
+function dbmHeader() {
+    const db = mainDb.load();
+    const days = Array(14).fill(0);
+    db.users.forEach(u => {
+        const age = Math.floor((Date.now() - Date.parse(u.createdAt)) / 86400000);
+        if (age >= 0 && age < 14) days[13 - age]++;
+    });
+    const total = DB_STATS.hits + DB_STATS.reads;
+    const avg = DB_STATS.ms.length ? DB_STATS.ms.reduce((a, b) => a + b, 0) / DB_STATS.ms.length : 0;
+    return [
+        dbG('MAIN    ') + db.users.length + ' users · ' + Object.keys(db.sessions).length + ' sessions · rev ' + db.meta.revision,
+        dbG('SIGNUPS ') + '\x1b[34m' + dbSpark(days, 14) + '\x1b[0m' + dbG(' 14 days    backups ') + mainDb.listBackups().length,
+        dbG('PERF    ') + 'cache ' + (total ? Math.round(DB_STATS.hits / total * 100) : 0) + '% · ' + DB_STATS.commits + ' commits / ' +
+            DB_STATS.ops + ' ops · ' + avg.toFixed(1) + 'ms ' + '\x1b[34m' + dbSpark(DB_STATS.ms, 14) + '\x1b[0m'
+    ];
+}
+
+function dbmBody(w) {
+    const room = Math.max(6, dbRowsAvail() - 10);
+    let L = [];
+    try {
+        const level = DBM.path.length;
+        const entry = DBM.path[0];
+        const where = 'databases' + DBM.path.map((p, i) => ' › ' + (i === 0 ? p.name : clip(p, 16))).join('');
+        const main = entry && entry.main;
+        const actions = level === 0 ? 'n new database · d delete database'
+            : level === 1 ? (main ? 'system models (fixed)' : 'a add model · d delete model')
+            : main && DBM.path[1] === 'data' ? 'r add key · e edit · d delete'
+            : main ? (DBM.path[1] === 'sessions' ? 'd revoke session' : DBM.path[1] === 'users' ? 'manage users in tab 2' : 'manage in tab 3')
+            : 'r add record · e edit · d delete';
+        if (DBM.model) {
+            const target = level ? entry : (dbmItems()[DBM.cursor[0]] || {}).value || { main: true, name: 'main' };
+            return dbmScrolled(dbmModelLines(target), room);
+        }
+        L.push('\x1b[36m' + where + '\x1b[0m', dbG(actions));
+        if (level === 3) {
+            const record = dbmRecord();
+            const text = record === undefined ? 'Record not found' : JSON.stringify(record, dbmHide, 2);
+            return L.concat(dbmScrolled(text.split('\n'), room - L.length));
+        }
+        if (level === 0 && room >= 10) L = dbmHeader().concat(L);
+        const items = dbmItems();
+        DBM.cursor[level] = Math.max(0, Math.min(DBM.cursor[level], items.length - 1));
+        const visible = Math.max(1, room - L.length);
+        const start = Math.max(0, Math.min(DBM.cursor[level] - Math.floor(visible / 2), items.length - visible));
+        items.slice(start, start + visible).forEach((it, i) => {
+            const text = clip(it.text, w - 6);
+            L.push(start + i === DBM.cursor[level] ? '\x1b[7m ▸ ' + text + ' \x1b[0m' : '   ' + text);
+        });
+        if (!items.length) L.push(dbG('   (empty)'));
+    } catch (err) {
+        L.push('\x1b[31mDatabase error: ' + err.message + '\x1b[0m', dbG('press u to restore a backup'));
+    }
+    return L.slice(0, room);
+}
+
+function dbmKeys() {
+    return dbK('↑↓ Enter') + dbG(' open ') + dbK('Esc') + dbG(' back ') + dbK('v') + dbG(' model ') +
+        dbK('b') + dbG(' backup ') + dbK('u') + dbG(' restore ') + dbK('c') + dbG(' check');
+}
+
+async function dbmAsk(label) {
+    return ((await question('\x1b[36m' + label + ':\x1b[0m \x1b[90m> \x1b[0m')) || '').trim();
+}
+
+async function dbmConfirm(text) {
+    console.log('\n \x1b[33m' + text + ' [y/N]\x1b[0m');
+    return (await readKey()).name === 'y';
+}
+
+async function dbmNewDatabase() {
+    const user = await dbPickUser('New database - owner');
+    if (!user) return;
+    console.clear();
+    const name = await dbmAsk('Database name');
+    if (!name) return;
+    createUserDb(user.id, name);
+    setNotice('Database "' + name + '" created for ' + user.email);
+}
+
+async function dbmWrite(edit) {
+    const [entry, collection, key] = DBM.path;
+    const selected = DBM.path.length === 3 ? key : (dbmItems()[DBM.cursor[2]] || {}).value;
+    if (entry.main && collection !== 'data') return setNotice('This collection is read-only here', false);
+    if (edit && selected === undefined) return;
+    console.clear();
+    if (entry.main) {
+        const name = edit ? selected : checkDbName(await dbmAsk('Key'));
+        if (edit) console.log(dbG('current: ' + JSON.stringify(mainDb.load().data[name])));
+        const text = await dbmAsk('Value (JSON, empty cancels)');
+        if (!text) return;
+        const value = JSON.parse(text);
+        await mainDb.tx(db => { db.data[name] = value; });
+    } else {
+        const model = openUserDb(entry.userId, entry.name).load().models[collection];
+        console.log(dbG(Object.entries(model.fields).map(([f, r]) => f + ':' + r.type + (r.required ? '!' : '') + (r.unique ? '*' : '')).join(', ')));
+        if (edit) console.log(dbG('current: ' + JSON.stringify(model.records.find(r => r.id === selected))));
+        const text = await dbmAsk(edit ? 'Changed fields (JSON object)' : 'New record (JSON object)');
+        if (!text) return;
+        await saveRecord(entry.userId, entry.name, collection, edit ? selected : null, JSON.parse(text));
+    }
+    setNotice('Saved');
+}
+
+async function dbmDelete() {
+    const level = DBM.path.length;
+    const [entry, collection, key] = DBM.path;
+    const selected = level === 3 ? key : (dbmItems()[DBM.cursor[level]] || {}).value;
+    if (selected === undefined) return;
+    if (level === 0) {
+        if (selected.main) return setNotice('The main database cannot be deleted', false);
+        if (!await dbmConfirm('Delete database "' + selected.name + '"? (a backup is kept)')) return;
+        deleteUserDb(selected.userId, selected.name);
+    } else if (level === 1) {
+        if (entry.main) return setNotice('System models are fixed', false);
+        if (!await dbmConfirm('Delete model "' + selected + '" and its records?')) return;
+        openUserDb(entry.userId, entry.name).backup('manual');
+        await dropModel(entry.userId, entry.name, selected);
+    } else {
+        if (entry.main && collection !== 'data' && collection !== 'sessions') return setNotice('Read-only here', false);
+        if (!await dbmConfirm('Delete this record?')) return;
+        if (entry.main) await mainDb.tx(db => { delete db[collection][selected]; });
+        else await removeRecord(entry.userId, entry.name, collection, selected);
+        if (level === 3) DBM.path.pop();
+    }
+    setNotice('Deleted');
+}
+
+async function dbmAddModel() {
+    const entry = DBM.path[0];
+    console.clear();
+    const model = await dbmAsk('Model name (e.g. posts)');
+    if (!model) return;
+    console.log(dbG('fields: name:type  types: ' + Object.keys(DB_TYPES).join(' ') + '   ! required  * unique'));
+    console.log(dbG('example: title:string!, slug:string!*, views:number, published:boolean'));
+    const spec = await dbmAsk('Fields');
+    if (!spec) return;
+    await defineModel(entry.userId, entry.name, model, spec);
+    setNotice('Model "' + model + '" created');
+}
+
+function dbmTarget() {
+    if (DBM.path.length) return DBM.path[0];
+    let selected;
+    try { selected = (dbmItems()[DBM.cursor[0]] || {}).value; } catch (err) {}
+    return selected || { main: true, name: 'main' };
+}
+
+async function dbmRestore() {
+    const entry = dbmTarget();
+    const source = dbmOpen(entry);
+    const files = source.listBackups();
+    if (!files.length) return setNotice('No backups of "' + entry.name + '" yet', false);
+    const pick = await selectItem({ title: 'Restore ' + entry.name, items: files.map(f => ({ label: f.slice(source.base.length + 1, -5), value: f })) });
+    if (!pick) return;
+    if (!await dbmConfirm('Replace "' + entry.name + '" with this backup?' + (entry.main ? ' Everyone is signed out.' : ''))) return;
+    source.restore(pick.value, entry.main ? db => { db.sessions = {}; } : null);
+    DBM.path = [];
+    setNotice('Restored ' + entry.name);
+}
+
+// Integrity check; on the main database it also removes expired / orphan sessions
+async function dbmCheck() {
+    const entry = dbmTarget();
+    const problems = [];
+    if (entry.main) {
+        const removed = mainDb.txSync(db => {
+            const ids = new Set(db.users.map(u => u.id));
+            let n = 0;
+            for (const [k, s] of Object.entries(db.sessions)) {
+                if (!s || s.expires < Date.now() || !ids.has(s.userId)) { delete db.sessions[k]; n++; }
+            }
+            return n || DB_SKIP;
+        });
+        const db = mainDb.load();
+        const emails = db.users.length - new Set(db.users.map(u => u.email)).size;
+        if (emails) problems.push(emails + ' duplicated email(s)');
+        const orphans = dbmDatabases().filter(d => d.owner === '(deleted user)').length;
+        if (orphans) problems.push(orphans + ' database(s) without owner');
+        if (removed !== DB_SKIP) setNotice('Removed ' + removed + ' dead session(s)' + (problems.length ? ' · ' + problems.join(' · ') : ''));
+        else setNotice(problems.length ? problems.join(' · ') : 'main is healthy', !problems.length);
+        return;
+    }
+    const db = openUserDb(entry.userId, entry.name).load();
+    for (const [name, model] of Object.entries(db.models)) {
+        for (const record of model.records) {
+            try { validateRecord(model, record, record.id); } catch (err) { problems.push(name + ': ' + err.message); }
+        }
+    }
+    setNotice(problems.length ? problems.length + ' problem(s), first: ' + problems[0] : entry.name + ' is healthy', !problems.length);
+}
+
+async function dbmKey(k, run) {
+    const level = DBM.path.length;
+    const move = d => {
+        if (DBM.model || level === 3) DBM.scroll += d;
+        else DBM.cursor[level] = Math.max(0, DBM.cursor[level] + d);
+    };
+    if (k.name === 'up') move(-1);
+    else if (k.name === 'down') move(1);
+    else if (k.name === 'pageup') move(-10);
+    else if (k.name === 'pagedown') move(10);
+    else if (k.name === 'v') { DBM.model = !DBM.model; DBM.scroll = 0; }
+    else if (k.name === 'escape' || k.name === 'backspace') {
+        if (DBM.model) DBM.model = false;
+        else DBM.path.pop();
+        DBM.scroll = 0;
+    }
+    else if (k.name === 'b') await run(async () => {
+        const entry = dbmTarget();
+        setNotice(dbmOpen(entry).backup('manual') ? 'Backup of ' + entry.name + ' saved' : 'Nothing to back up');
+    });
+    else if (k.name === 'u') await run(dbmRestore);
+    else if (k.name === 'c') await run(dbmCheck);
+    else if (DBM.model) return;
+    else if ((k.name === 'return' || k.name === 'enter') && level < 3) {
+        await run(async () => {
+            const item = dbmItems()[DBM.cursor[level]];
+            if (!item) return;
+            DBM.path.push(item.value);
+            if (level < 2) DBM.cursor[level + 1] = 0;
+            DBM.scroll = 0;
+        });
+    }
+    else if (k.name === 'n' && level === 0) await run(dbmNewDatabase);
+    else if (k.name === 'd') await run(dbmDelete);
+    else if (k.name === 'a' && level === 1 && !DBM.path[0].main) await run(dbmAddModel);
+    else if (k.name === 'r' && level === 2) await run(() => dbmWrite(false));
+    else if (k.name === 'e' && level >= 2) await run(() => dbmWrite(true));
+}
+
 function dbUserRecord(id) {
     const u = dbUsers();
     return u.ok ? (u.users.find(x => x.id === id) || null) : null;
@@ -3134,6 +3966,8 @@ function dbBody(tab, w) {
     const maxBody = Math.max(6, dbRowsAvail() - 10);
     const modeColors = { vanilla: '\x1b[32m', balanced: '\x1b[33m', external: '\x1b[31m' };
     const L = [];
+
+    if (tab === 5) return dbmBody(w);
 
     if (tab === 0) {
         const u = dbUsers();
@@ -3270,12 +4104,13 @@ function dbBody(tab, w) {
 }
 
 function dbFooter(tab) {
-    const nav = dbK('Tab') + dbG('/') + dbK('←→') + dbG('/') + dbK('1-5') + dbG(' switch  ') + dbK('i') + dbG(' instance  ') + dbK('q') + dbG(' quit');
+    const nav = dbK('Tab') + dbG('/') + dbK('←→') + dbG('/') + dbK('1-6') + dbG(' switch  ') + dbK('i') + dbG(' instance  ') + dbK('q') + dbG(' quit');
     let own = '';
     if (tab === 0) own = dbK('g') + dbG(' mode  ') + dbK('c') + dbG(' clear chat history');
     else if (tab === 1) own = dbK('↑↓') + dbG(' select  ') + dbK('Enter') + dbG(' open  ') + dbK('/') + dbG(' search  ') + dbK('n') + dbG(' new  ') + dbK('p') + dbG(' password  ') + dbK('o') + dbG(' sign out  ') + dbK('d') + dbG(' delete');
     else if (tab === 2) own = dbK('s') + dbG(' select  ') + dbK('m') + dbG(' model  ') + dbK('a') + dbG(' add  ') + dbK('d') + dbG(' delete  ') + dbK('g') + dbG(' mode  ') + dbK('e') + dbG(' domain');
     else if (tab === 3) own = dbG('Drafts are created & switched from the chat widget');
+    else if (tab === 5) own = dbmKeys();
     return own ? [own, nav] : [nav];
 }
 
@@ -3374,11 +4209,13 @@ async function actUserCreate() {
     if (pe) return setNotice(pe, false);
     const pw2 = await questionHidden('\x1b[36mRepeat password:\x1b[0m \x1b[90m> \x1b[0m');
     if (pw !== pw2) return setNotice('Passwords do not match', false);
-    const db = loadUsersDb();
-    if (db.users.some(u => u.email === email)) return setNotice('This email is already registered', false);
     const { salt, hash } = hashPassword(pw);
-    db.users.push({ id: crypto.randomUUID(), email, salt, hash, createdAt: new Date().toISOString(), lastLoginAt: null });
-    saveUsersDb(db);
+    const created = await mainDb.tx(db => {
+        if (db.users.some(u => u.email === email)) return false;
+        db.users.push({ id: crypto.randomUUID(), email, salt, hash, createdAt: new Date().toISOString(), lastLoginAt: null });
+        return true;
+    });
+    if (!created) return setNotice('This email is already registered', false);
     setNotice('User ' + email + ' created');
 }
 
@@ -3392,23 +4229,23 @@ async function actUserPassword() {
     if (pe) return setNotice(pe, false);
     const pw2 = await questionHidden('\x1b[36mRepeat password:\x1b[0m \x1b[90m> \x1b[0m');
     if (pw !== pw2) return setNotice('Passwords do not match', false);
-    const db = loadUsersDb();
-    const user = db.users.find(x => x.id === u.id);
-    if (!user) return setNotice('User not found', false);
     const { salt, hash } = hashPassword(pw);
-    user.salt = salt;
-    user.hash = hash;
-    dbDropSessions(db, user.id);
-    saveUsersDb(db);
+    const user = await mainDb.tx(db => {
+        const found = db.users.find(x => x.id === u.id);
+        if (!found) return null;
+        found.salt = salt;
+        found.hash = hash;
+        dbDropSessions(db, found.id);
+        return found;
+    });
+    if (!user) return setNotice('User not found', false);
     setNotice('Password of ' + user.email + ' updated (signed out everywhere)');
 }
 
 async function actUserSignout() {
     const u = await dbPickUser('Sign user out everywhere');
     if (!u) return;
-    const db = loadUsersDb();
-    dbDropSessions(db, u.id);
-    saveUsersDb(db);
+    await mainDb.tx(db => dbDropSessions(db, u.id));
     setNotice(u.email + ' signed out everywhere');
 }
 
@@ -3418,10 +4255,10 @@ async function actUserDelete() {
     console.log('\n \x1b[33mDelete ' + u.email + ' permanently? [y/N]\x1b[0m');
     const k = await readKey();
     if (k.name !== 'y') return setNotice('Cancelled', false);
-    const db = loadUsersDb();
-    dbDropSessions(db, u.id);
-    db.users = db.users.filter(x => x.id !== u.id);
-    saveUsersDb(db);
+    await mainDb.tx(db => {
+        dbDropSessions(db, u.id);
+        db.users = db.users.filter(x => x.id !== u.id);
+    });
     setNotice('User ' + u.email + ' deleted');
 }
 
@@ -3502,7 +4339,7 @@ async function dashboardScreen() {
         const tab = DB_STATE.tab;
         if (k.name === 'tab' || k.name === 'right') DB_STATE.tab = (tab + 1) % n;
         else if (k.name === 'left') DB_STATE.tab = (tab + n - 1) % n;
-        else if (/^[1-5]$/.test(k.ch || '')) DB_STATE.tab = Number(k.ch) - 1;
+        else if (/^[1-6]$/.test(k.ch || '')) DB_STATE.tab = Number(k.ch) - 1;
         else if (k.name === 'q') await run(actQuit);
         else if (tab === 0) {
             if (k.name === 'g') await run(actCycleMode);
@@ -3523,6 +4360,8 @@ async function dashboardScreen() {
             else if (k.name === 'd') await run(actDeleteConfig);
             else if (k.name === 'g') await run(actCycleMode);
             else if (k.name === 'e') await run(actSetDomain);
+        } else if (tab === 5) {
+            await dbmKey(k, run);
         }
     }
 }
@@ -3575,8 +4414,7 @@ async function parseArgs() {
     const args = process.argv.slice(2);
     const config = {};
     migrateLegacyConfig();
-    const tokenPath = GLOBAL_CONFIG_PATH;
-    let saved = existsSync(tokenPath) ? JSON.parse(readFileSync(tokenPath, 'utf8')) : {};
+    let saved = loadGlobalSaved();
 
     // Instance = first positional arg (node YandBox.js myapp -> ./myapp). Commands keep working.
     // No name (or keys/models) -> start in the config menu, where an instance can be opened.
@@ -3605,7 +4443,7 @@ async function parseArgs() {
         }
         delete saved.keys;
         saved.activeConfig = saved.activeConfig || Object.keys(saved.configs)[0] || null;
-        writeFileSync(tokenPath, JSON.stringify(saved, null, 2));
+        writeGlobalSaved(saved);
     }
     
     if (args.includes('new')) {
@@ -3684,13 +4522,15 @@ async function parseArgs() {
     }
 
     if (args.includes('--clear')) {
-        writeFileSync(tokenPath, JSON.stringify({ 
-            configs: saved.configs || {}, 
-            activeConfig: saved.activeConfig || null,
-            totalCost: saved.totalCost || 0,
-            generationMode: saved.generationMode || 'balanced',
-            allowedDomains: saved.allowedDomains || []
-        }, null, 2));
+        mainDb.txSync(db => {
+            db.config = {
+                configs: saved.configs || {},
+                activeConfig: saved.activeConfig || null,
+                totalCost: saved.totalCost || 0,
+                generationMode: saved.generationMode || 'balanced',
+                allowedDomains: saved.allowedDomains || []
+            };
+        });
         console.log('\x1b[32m✓ Logs cleared (configurations preserved)\x1b[0m');
         process.exit(0);
     }
@@ -3703,7 +4543,7 @@ async function parseArgs() {
             const cfgName = arg.split('=')[1];
             if (saved.configs && saved.configs[cfgName]) {
                 saved.activeConfig = cfgName;
-                writeFileSync(tokenPath, JSON.stringify(saved, null, 2));
+                writeGlobalSaved(saved);
                 console.log(`\n\x1b[32m✓ Activated configuration: ${cfgName}\x1b[0m\n`);
             } else {
                 console.log(`\n\x1b[31m✗ Configuration not found: ${cfgName}\x1b[0m\n`);
@@ -3724,7 +4564,7 @@ async function parseArgs() {
             
             if (configs[arg]) {
                 saved.activeConfig = arg;
-                writeFileSync(tokenPath, JSON.stringify(saved, null, 2));
+                writeGlobalSaved(saved);
                 console.log(`\n\x1b[32m✓ Activated configuration: ${arg}\x1b[0m\n`);
                 return config;
             }
@@ -3743,7 +4583,7 @@ async function parseArgs() {
             
             saved.configs = configs;
             saved.activeConfig = 'default';
-            writeFileSync(tokenPath, JSON.stringify(saved, null, 2));
+            writeGlobalSaved(saved);
             
             console.log('\x1b[32m✓ ' + provider.toUpperCase() + ' token saved! Starting with default model.\x1b[0m');
             console.log('\x1b[90m  Run "node YandBox.js models" to change.\x1b[0m\n');
@@ -3817,7 +4657,7 @@ async function parseArgs() {
         
         saved.configs = configs;
         saved.activeConfig = 'default';
-        writeFileSync(tokenPath, JSON.stringify(saved, null, 2));
+        writeGlobalSaved(saved);
         
         console.log('\n\x1b[32m✓ Configuration saved! Starting server...\x1b[0m\n');
         return config;
