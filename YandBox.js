@@ -1186,7 +1186,9 @@ const AUTH_WIDGET_JS = `
   }
   place();
   try { window.parent.addEventListener('resize', placeSoon); } catch (e) {}
-  window.addEventListener('resize', placeSoon);
+  // capture phase + stopImmediatePropagation: the chat widget's own resize handler would shrink
+  // the frame back to the icon size and start a resize loop (blinking) while logged out
+  window.addEventListener('resize', function(e){ e.stopImmediatePropagation(); placeSoon(); }, true);
   setTimeout(function(){ email.focus(); }, 50);
 })();
 `;
