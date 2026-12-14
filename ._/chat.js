@@ -143,13 +143,22 @@ const html = `<!DOCTYPE html>
     }
     #chat-input::placeholder { color: #666; }
     #send-button {
-        background: none;
+        background: #007BFF;
         border: none;
-        color: #007BFF;
-        font-size: 24px;
+        color: #fff;
+        width: 34px;
+        height: 34px;
+        border-radius: 50%;
+        font-size: 14px;
+        line-height: 1;
         cursor: pointer;
-        padding: 0 5px;
+        padding: 0;
+        flex-shrink: 0;
+        transition: filter 0.15s, transform 0.15s;
     }
+    #send-button:hover { filter: brightness(1.12); }
+    #send-button:active { transform: scale(0.92); }
+    #send-button:disabled { opacity: 0.5; cursor: default; }
 
     .chat-message {
         background-color: #0056b3;
@@ -160,109 +169,243 @@ const html = `<!DOCTYPE html>
         word-break: break-word;
     }
 
-    /* ---------- Drafts (pages) manager ---------- */
+    /* ---------- Drafts (pages): 2-row chip strip + settings + manager ---------- */
     #yb-drafts-bar {
         display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 4px 12px 6px;
-        font-size: 12px;
-        gap: 8px;
+        align-items: flex-start;
+        gap: 6px;
+        padding: 0 10px 8px 4px;
     }
-    #yb-draft-name {
-        font-weight: 600;
+    #yb-strip {
+        position: relative;
+        flex: 1;
+        min-width: 0;
+        display: grid;
+        grid-template-rows: repeat(2, 26px);
+        grid-auto-flow: column;
+        grid-auto-columns: max-content;
+        gap: 6px;
+        padding: 0 12px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+        cursor: grab;
+        touch-action: pan-x;
+        -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 10px, #000 calc(100% - 12px), transparent 100%);
+        mask-image: linear-gradient(90deg, transparent 0, #000 10px, #000 calc(100% - 12px), transparent 100%);
+    }
+    #yb-strip::-webkit-scrollbar { display: none; }
+    #yb-strip.drag { cursor: grabbing; }
+    .yb-chip {
+        display: block;
+        height: 26px;
+        line-height: 26px;
+        max-width: 96px;
+        padding: 0 11px;
+        border-radius: 999px;
+        background: rgba(255,255,255,0.14);
+        color: #fff;
+        font-size: 12px;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        opacity: 0.95;
-    }
-    #yb-drafts-toggle {
-        background: rgba(255,255,255,0.16);
-        border: 1px solid rgba(255,255,255,0.35);
-        color: #fff;
-        font-size: 11px;
-        font-weight: 600;
-        padding: 3px 10px;
-        border-radius: 999px;
         cursor: pointer;
-        white-space: nowrap;
+        outline: none;
+        transition: background 0.15s, color 0.15s;
     }
-    #yb-drafts-toggle:hover { background: rgba(255,255,255,0.3); }
+    .yb-chip:hover { background: rgba(255,255,255,0.28); }
+    .yb-chip.active { background: #fff; color: #007BFF; font-weight: 600; }
+    .yb-chip.edit { background: #fff; color: #1a1a1a; max-width: none; padding: 0 6px 0 10px; cursor: text; }
+    .yb-chip input {
+        width: 96px;
+        height: 26px;
+        border: none;
+        outline: none;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        user-select: text;
+        -webkit-user-select: text;
+    }
+    #yb-side { display: flex; flex-direction: column; gap: 6px; }
+    #yb-side button, .yb-back {
+        width: 26px;
+        height: 26px;
+        border: none;
+        border-radius: 50%;
+        background: rgba(255,255,255,0.18);
+        color: #fff;
+        font-size: 14px;
+        line-height: 1;
+        padding: 0;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        transition: background 0.15s, transform 0.15s;
+    }
+    #yb-side button:hover, .yb-back:hover { background: rgba(255,255,255,0.34); }
+    #yb-side button:active, .yb-back:active { transform: scale(0.92); }
+    #yb-add { font-size: 18px !important; }
 
     #yb-drafts-panel {
         position: absolute;
-        top: 62px;
+        top: 42px;
         left: 0;
         right: 0;
         bottom: 0;
         display: none;
-        flex-direction: column;
-        background: #0062cc;
+        background: #0a5fd0;
         color: #fff;
-        padding: 10px 12px;
         z-index: 5;
     }
     #yb-drafts-panel.open { display: flex; }
+    .yb-view {
+        display: none;
+        flex: 1;
+        min-height: 0;
+        flex-direction: column;
+        padding: 6px 12px 12px;
+    }
+    .yb-view.on { display: flex; }
+    .yb-p-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        margin-bottom: 10px;
+    }
+    .yb-wide {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        width: 100%;
+        padding: 11px 14px;
+        border: none;
+        border-radius: 12px;
+        background: rgba(255,255,255,0.14);
+        color: #fff;
+        font-size: 13px;
+        text-align: left;
+        cursor: pointer;
+        transition: background 0.15s;
+    }
+    .yb-wide:hover { background: rgba(255,255,255,0.26); }
+    #yb-search {
+        flex: 1;
+        min-width: 0;
+        height: 26px;
+        border: none;
+        border-radius: 999px;
+        padding: 0 12px;
+        font-size: 12px;
+        background: rgba(255,255,255,0.18);
+        color: #fff;
+        outline: none;
+        user-select: text;
+        -webkit-user-select: text;
+    }
+    #yb-search::placeholder { color: rgba(255,255,255,0.65); }
     #yb-drafts-list {
         flex: 1;
         overflow-y: auto;
         margin-bottom: 8px;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(255,255,255,0.35) transparent;
     }
-    .yb-draft-row {
+    .yb-row {
         display: flex;
         align-items: center;
-        gap: 6px;
-        padding: 6px 8px;
-        border-radius: 8px;
+        gap: 4px;
+        height: 32px;
+        padding: 0 6px 0 12px;
+        border-radius: 10px;
         background: rgba(255,255,255,0.08);
-        margin-bottom: 5px;
+        margin-bottom: 4px;
         font-size: 13px;
     }
-    .yb-draft-row.active { background: rgba(255,255,255,0.22); font-weight: 600; }
-    .yb-draft-row .yb-draft-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
-    .yb-draft-row.active .yb-draft-name { cursor: default; }
-    .yb-draft-row button {
-        background: rgba(255,255,255,0.16);
-        border: none;
-        color: #fff;
-        width: 24px;
+    .yb-row.active { background: rgba(255,255,255,0.22); font-weight: 600; }
+    .yb-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+    .yb-row.active .yb-row-name { cursor: default; }
+    .yb-row input {
+        flex: 1;
+        min-width: 0;
         height: 24px;
+        border: none;
         border-radius: 6px;
-        cursor: pointer;
+        padding: 0 8px;
+        font-size: 13px;
+        color: #222;
+        outline: none;
+        user-select: text;
+        -webkit-user-select: text;
+    }
+    .yb-rb {
+        height: 24px;
+        min-width: 24px;
+        border: none;
+        border-radius: 999px;
+        background: transparent;
+        color: #fff;
         font-size: 12px;
         line-height: 1;
+        opacity: 0.75;
+        cursor: pointer;
+        transition: background 0.15s, opacity 0.15s;
     }
-    .yb-draft-row button:hover { background: rgba(255,255,255,0.35); }
-    .yb-draft-current {
-        font-size: 10px;
-        text-transform: uppercase;
-        opacity: 0.8;
-        padding: 0 6px;
-    }
-    #yb-drafts-create {
-        display: flex;
-        gap: 6px;
-    }
+    .yb-rb:hover { background: rgba(255,255,255,0.25); opacity: 1; }
+    .yb-rb.warn { background: #e5484d; opacity: 1; padding: 0 9px; font-size: 11px; }
+    .yb-rb:disabled { opacity: 0.2; cursor: default; background: transparent; }
+    .yb-empty { text-align: center; font-size: 12px; opacity: 0.7; padding: 16px 0; }
+    #yb-drafts-create { display: flex; gap: 6px; }
     #yb-new-draft-name {
         flex: 1;
+        min-width: 0;
+        height: 30px;
         border: none;
-        border-radius: 8px;
-        padding: 8px;
+        border-radius: 999px;
+        padding: 0 12px;
         font-size: 13px;
         color: #333;
         outline: none;
+        user-select: text;
+        -webkit-user-select: text;
     }
     #yb-create-draft {
-        background: #003d80;
+        width: 30px;
+        height: 30px;
         border: none;
-        color: #fff;
-        padding: 8px 12px;
-        border-radius: 8px;
-        font-size: 13px;
-        font-weight: 600;
+        border-radius: 50%;
+        background: #fff;
+        color: #007BFF;
+        font-size: 18px;
+        line-height: 1;
+        padding: 0;
         cursor: pointer;
+        flex-shrink: 0;
+        transition: transform 0.15s;
     }
-    #yb-drafts-msg { font-size: 11px; min-height: 14px; margin-top: 6px; opacity: 0.9; }
+    #yb-create-draft:active { transform: scale(0.92); }
+    #yb-drafts-msg {
+        position: absolute;
+        left: 12px;
+        right: 12px;
+        bottom: 60px;
+        background: rgba(0,0,0,0.72);
+        color: #fff;
+        font-size: 12px;
+        padding: 7px 12px;
+        border-radius: 999px;
+        text-align: center;
+        opacity: 0;
+        transform: translateY(6px);
+        transition: opacity 0.2s, transform 0.2s;
+        pointer-events: none;
+        z-index: 9;
+    }
+    #yb-drafts-msg.show { opacity: 1; transform: none; }
 </style>
 </head>
 <body>
@@ -275,17 +418,33 @@ const html = `<!DOCTYPE html>
             <div id="close-icon"></div>
         </div>
         <div id="yb-drafts-bar">
-            <span id="yb-draft-name">draft</span>
-            <button id="yb-drafts-toggle" type="button">Drafts</button>
+            <div id="yb-strip"></div>
+            <div id="yb-side">
+                <button id="yb-add" type="button" title="New draft">+</button>
+                <button id="yb-cfg" type="button" title="Settings">⚙</button>
+            </div>
         </div>
         <div id="yb-drafts-panel">
-            <div id="yb-drafts-list"></div>
-            <div id="yb-drafts-create">
-                <input id="yb-new-draft-name" type="text" placeholder="new draft name" autocomplete="off">
-                <button id="yb-create-draft" type="button">Create</button>
+            <div class="yb-view on" id="yb-cfg-view">
+                <div class="yb-p-head">
+                    <button class="yb-back" id="yb-cfg-back" type="button" title="Back">‹</button>
+                    <span>Settings</span>
+                </div>
+                <button class="yb-wide" id="yb-open-all" type="button"><span>All drafts</span><span id="yb-count"></span></button>
             </div>
-            <div id="yb-drafts-msg"></div>
+            <div class="yb-view" id="yb-all-view">
+                <div class="yb-p-head">
+                    <button class="yb-back" id="yb-all-back" type="button" title="Back">‹</button>
+                    <input id="yb-search" type="text" placeholder="Search drafts" autocomplete="off">
+                </div>
+                <div id="yb-drafts-list"></div>
+                <div id="yb-drafts-create">
+                    <input id="yb-new-draft-name" type="text" placeholder="new draft" autocomplete="off">
+                    <button id="yb-create-draft" type="button">+</button>
+                </div>
+            </div>
         </div>
+        <div id="yb-drafts-msg"></div>
         <div id="chat-content"></div>
         <div id="chat-input-area">
             <input type="text" id="chat-input" placeholder="Type your message…" autocomplete="off">
@@ -304,15 +463,21 @@ const html = `<!DOCTYPE html>
     const chatInput = document.getElementById('chat-input');
     const sendButton = document.getElementById('send-button');
 
-    // ---------- Drafts (pages) manager ----------
-    const draftNameEl = document.getElementById('yb-draft-name');
-    const draftsToggle = document.getElementById('yb-drafts-toggle');
+    // ---------- Drafts (pages): chip strip + settings + manager ----------
+    const draftsStrip = document.getElementById('yb-strip');
+    const draftsAdd = document.getElementById('yb-add');
+    const draftsCfg = document.getElementById('yb-cfg');
     const draftsPanel = document.getElementById('yb-drafts-panel');
     const draftsList = document.getElementById('yb-drafts-list');
+    const draftsSearch = document.getElementById('yb-search');
+    const draftsCount = document.getElementById('yb-count');
     const newDraftInput = document.getElementById('yb-new-draft-name');
     const createDraftBtn = document.getElementById('yb-create-draft');
     const draftsMsg = document.getElementById('yb-drafts-msg');
     let currentDraft = '';
+    let ybDrafts = [];
+    let ybCreating = false;
+    let ybMsgTimer = null;
 
     function ybApi(url, body) {
         const opts = body
@@ -323,42 +488,229 @@ const html = `<!DOCTYPE html>
         });
     }
 
+    function ybMsg(text) {
+        if (!draftsMsg) return;
+        draftsMsg.textContent = text;
+        draftsMsg.classList.add('show');
+        clearTimeout(ybMsgTimer);
+        ybMsgTimer = setTimeout(function(){ draftsMsg.classList.remove('show'); }, 2600);
+    }
+
+    function ybClean(v) {
+        return String(v || '').trim().split(' ').join('-');
+    }
+
+    function ybOn(id, ev, fn) {
+        var el = document.getElementById(id);
+        if (el) el.addEventListener(ev, fn);
+    }
+
+    function ybView(which) {
+        var cfg = document.getElementById('yb-cfg-view');
+        var all = document.getElementById('yb-all-view');
+        if (cfg) cfg.classList.toggle('on', which === 'cfg');
+        if (all) all.classList.toggle('on', which === 'all');
+    }
+
+    function ybCenterActive() {
+        if (!draftsStrip) return;
+        var a = draftsStrip.querySelector('.yb-chip.active');
+        if (!a) return;
+        draftsStrip.scrollLeft = a.offsetLeft - (draftsStrip.clientWidth / 2) + (a.offsetWidth / 2);
+    }
+
+    function ybChip(dr) {
+        var c = document.createElement('div');
+        c.className = 'yb-chip' + (dr.active ? ' active' : '');
+        c.tabIndex = 0;
+        c.textContent = dr.name;
+        c.title = dr.active ? dr.name + ' (click to rename)' : dr.name;
+        c.addEventListener('click', function(){
+            if (dr.active) ybEditChip(c, dr.name);
+            else ybSwitchDraft(dr.name);
+        });
+        c.addEventListener('keydown', function(e){
+            if (e.target === c && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                if (dr.active) ybEditChip(c, dr.name);
+                else ybSwitchDraft(dr.name);
+            }
+        });
+        return c;
+    }
+
+    function ybRenderStrip() {
+        if (!draftsStrip) return;
+        draftsStrip.innerHTML = '';
+        ybDrafts.forEach(function(dr){ draftsStrip.appendChild(ybChip(dr)); });
+        ybCenterActive();
+    }
+
+    function ybEditChip(chip, name) {
+        if (chip.classList.contains('edit')) return;
+        chip.classList.add('edit');
+        chip.textContent = '';
+        var inp = document.createElement('input');
+        inp.type = 'text';
+        inp.value = name;
+        inp.maxLength = 64;
+        inp.spellcheck = false;
+        inp.setAttribute('autocomplete', 'off');
+        chip.appendChild(inp);
+        var done = false;
+        function finish(save) {
+            if (done) return;
+            done = true;
+            var v = ybClean(inp.value);
+            if (save && v && v !== name) ybRenameDraft(name, v);
+            else ybRenderStrip();
+        }
+        inp.addEventListener('keydown', function(e){
+            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+            e.stopPropagation();
+        });
+        inp.addEventListener('blur', function(){ finish(true); });
+        inp.focus();
+        inp.select();
+    }
+
+    function ybStartCreate() {
+        if (ybCreating || !draftsStrip) return;
+        ybCreating = true;
+        var used = {};
+        ybDrafts.forEach(function(d){ used[d.name] = 1; });
+        var n = 1;
+        while (used['draft-' + n]) n++;
+        var chip = document.createElement('div');
+        chip.className = 'yb-chip edit';
+        var inp = document.createElement('input');
+        inp.type = 'text';
+        inp.value = 'draft-' + n;
+        inp.maxLength = 64;
+        inp.spellcheck = false;
+        inp.setAttribute('autocomplete', 'off');
+        chip.appendChild(inp);
+        draftsStrip.insertBefore(chip, draftsStrip.firstChild);
+        draftsStrip.scrollLeft = 0;
+        var done = false;
+        function finish(save) {
+            if (done) return;
+            done = true;
+            var v = ybClean(inp.value);
+            if (save && v) {
+                ybCreateDraft(v);
+            } else {
+                ybCreating = false;
+                ybRenderStrip();
+            }
+        }
+        inp.addEventListener('keydown', function(e){
+            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+            e.stopPropagation();
+        });
+        inp.addEventListener('blur', function(){ finish(false); });
+        inp.focus();
+        inp.select();
+    }
+
+    function ybRow(dr) {
+        var row = document.createElement('div');
+        row.className = 'yb-row' + (dr.active ? ' active' : '');
+        var name = document.createElement('span');
+        name.className = 'yb-row-name';
+        name.textContent = dr.name;
+        name.title = dr.name;
+        if (!dr.active) {
+            name.addEventListener('click', function(){ ybSwitchDraft(dr.name); });
+        }
+        row.appendChild(name);
+
+        var ren = document.createElement('button');
+        ren.type = 'button';
+        ren.className = 'yb-rb';
+        ren.textContent = '✎';
+        ren.title = 'Rename';
+        ren.addEventListener('click', function(e){
+            e.stopPropagation();
+            var inp = document.createElement('input');
+            inp.type = 'text';
+            inp.value = dr.name;
+            inp.maxLength = 64;
+            inp.spellcheck = false;
+            row.replaceChild(inp, name);
+            var done = false;
+            function finish(save) {
+                if (done) return;
+                done = true;
+                var v = ybClean(inp.value);
+                if (save && v && v !== dr.name) ybRenameDraft(dr.name, v);
+                else ybRenderAll();
+            }
+            inp.addEventListener('keydown', function(ev){
+                if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+                else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+                ev.stopPropagation();
+            });
+            inp.addEventListener('blur', function(){ finish(true); });
+            inp.focus();
+            inp.select();
+        });
+        row.appendChild(ren);
+
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'yb-rb';
+        del.textContent = '✕';
+        del.title = dr.active ? 'Switch to another draft to delete this one' : 'Delete';
+        del.disabled = !!dr.active;
+        var armed = false;
+        var armTimer = null;
+        del.addEventListener('click', function(e){
+            e.stopPropagation();
+            if (!armed) {
+                armed = true;
+                del.textContent = 'Delete?';
+                del.classList.add('warn');
+                armTimer = setTimeout(function(){
+                    armed = false;
+                    del.textContent = '✕';
+                    del.classList.remove('warn');
+                }, 3000);
+            } else {
+                clearTimeout(armTimer);
+                ybDeleteDraft(dr.name);
+            }
+        });
+        row.appendChild(del);
+        return row;
+    }
+
+    function ybRenderAll() {
+        if (!draftsList) return;
+        var q = (draftsSearch && draftsSearch.value || '').trim().toLowerCase();
+        draftsList.innerHTML = '';
+        var shown = 0;
+        ybDrafts.forEach(function(dr){
+            if (q && dr.name.toLowerCase().indexOf(q) === -1) return;
+            shown++;
+            draftsList.appendChild(ybRow(dr));
+        });
+        if (!shown) {
+            var empty = document.createElement('div');
+            empty.className = 'yb-empty';
+            empty.textContent = q ? 'No match' : 'No drafts yet';
+            draftsList.appendChild(empty);
+        }
+    }
+
     function ybRenderDrafts(data) {
         currentDraft = data.active || '';
-        if (draftNameEl) draftNameEl.textContent = currentDraft || 'draft';
-        if (!draftsList) return;
-        draftsList.innerHTML = '';
-        (data.drafts || []).forEach(function(dr) {
-            var row = document.createElement('div');
-            row.className = 'yb-draft-row' + (dr.active ? ' active' : '');
-            var name = document.createElement('span');
-            name.className = 'yb-draft-name';
-            name.textContent = dr.name;
-            if (!dr.active) {
-                name.addEventListener('click', function(){ ybSwitchDraft(dr.name); });
-            }
-            row.appendChild(name);
-            if (dr.active) {
-                var cur = document.createElement('span');
-                cur.className = 'yb-draft-current';
-                cur.textContent = 'active';
-                row.appendChild(cur);
-            } else {
-                var ren = document.createElement('button');
-                ren.type = 'button';
-                ren.textContent = '✎';
-                ren.title = 'Rename';
-                ren.addEventListener('click', function(e){ e.stopPropagation(); ybRenameDraft(dr.name); });
-                var del = document.createElement('button');
-                del.type = 'button';
-                del.textContent = '✕';
-                del.title = 'Delete';
-                del.addEventListener('click', function(e){ e.stopPropagation(); ybDeleteDraft(dr.name); });
-                row.appendChild(ren);
-                row.appendChild(del);
-            }
-            draftsList.appendChild(row);
-        });
+        ybDrafts = data.drafts || [];
+        if (draftsCount) draftsCount.textContent = ybDrafts.length ? String(ybDrafts.length) : '';
+        if (!ybCreating) ybRenderStrip();
+        ybRenderAll();
     }
 
     function ybLoadDrafts() {
@@ -367,83 +719,145 @@ const html = `<!DOCTYPE html>
 
     function ybSwitchDraft(name) {
         if (!name || name === currentDraft) return;
-        if (draftsMsg) draftsMsg.textContent = 'Switching to ' + name + '...';
+        ybMsg('Switching to ' + name + '...');
         ybApi('/api/drafts/switch', { name: name }).then(function(d){
             if (d.__ok && d.success) {
                 localStorage.removeItem('chatHistory');
                 chatContent.innerHTML = '';
                 ybLoadDrafts();
-                if (draftsMsg) draftsMsg.textContent = 'Switched to ' + name;
+                ybMsg('Switched to ' + name);
                 ybHideDrafts();
             } else {
-                if (draftsMsg) draftsMsg.textContent = (d && d.error) || 'Could not switch draft';
+                ybMsg((d && d.error) || 'Could not switch draft');
             }
         });
     }
 
-    function ybRenameDraft(name) {
-        var to = prompt('Rename draft "' + name + '" to:', name);
-        if (!to || !to.trim() || to.trim() === name) return;
-        ybApi('/api/drafts/rename', { from: name, to: to.trim() }).then(function(d){
-            if (d.__ok && d.success) {
-                ybLoadDrafts();
-                if (draftsMsg) draftsMsg.textContent = 'Renamed to ' + to.trim();
-            } else {
-                if (draftsMsg) draftsMsg.textContent = (d && d.error) || 'Rename failed';
+    // Renaming the ACTIVE draft: the server refuses it, so move to another draft, rename, and come back.
+    function ybRenameDraft(from, to) {
+        to = ybClean(to);
+        if (!to || to === from) { ybRenderStrip(); ybRenderAll(); return Promise.resolve(); }
+        if (from !== currentDraft) {
+            return ybApi('/api/drafts/rename', { from: from, to: to }).then(function(d){
+                ybMsg(d.__ok && d.success ? 'Renamed to ' + to : ((d && d.error) || 'Rename failed'));
+                return ybLoadDrafts();
+            });
+        }
+        var other = null;
+        ybDrafts.forEach(function(x){ if (!other && !x.active) other = x.name; });
+        if (!other) {
+            ybMsg('Create another draft first to rename this one');
+            ybRenderStrip();
+            ybRenderAll();
+            return Promise.resolve();
+        }
+        return ybApi('/api/drafts/switch', { name: other }).then(function(d){
+            if (!(d.__ok && d.success)) {
+                ybMsg((d && d.error) || 'Could not rename right now');
+                return;
             }
-        });
+            return ybApi('/api/drafts/rename', { from: from, to: to }).then(function(r){
+                var ok = r.__ok && r.success;
+                ybMsg(ok ? 'Renamed to ' + to : ((r && r.error) || 'Rename failed'));
+                return ybApi('/api/drafts/switch', { name: ok ? to : from });
+            });
+        }).then(function(){ return ybLoadDrafts(); });
     }
 
     function ybDeleteDraft(name) {
-        if (!confirm('Delete draft "' + name + '" and all its files?')) return;
-        ybApi('/api/drafts/delete', { name: name }).then(function(d){
-            if (d.__ok && d.success) {
-                ybLoadDrafts();
-                if (draftsMsg) draftsMsg.textContent = 'Deleted ' + name;
-            } else {
-                if (draftsMsg) draftsMsg.textContent = (d && d.error) || 'Delete failed';
-            }
+        return ybApi('/api/drafts/delete', { name: name }).then(function(d){
+            ybMsg(d.__ok && d.success ? 'Deleted ' + name : ((d && d.error) || 'Delete failed'));
+            return ybLoadDrafts();
         });
     }
 
-    function ybCreateDraft() {
-        var name = (newDraftInput && newDraftInput.value || '').trim();
-        if (!name) { if (draftsMsg) draftsMsg.textContent = 'Type a draft name'; return; }
-        if (draftsMsg) draftsMsg.textContent = 'Creating ' + name + '...';
+    function ybCreateDraft(name) {
+        name = ybClean(name);
+        if (!name) { ybMsg('Type a draft name'); return; }
+        ybMsg('Creating ' + name + '...');
         ybApi('/api/drafts/create', { name: name }).then(function(d){
+            ybCreating = false;
             if (d.__ok && d.success) {
                 if (newDraftInput) newDraftInput.value = '';
                 localStorage.removeItem('chatHistory');
                 chatContent.innerHTML = '';
                 ybLoadDrafts();
-                if (draftsMsg) draftsMsg.textContent = 'Created & switched to ' + name;
+                ybMsg('Created ' + name);
                 ybHideDrafts();
             } else {
-                if (draftsMsg) draftsMsg.textContent = (d && d.error) || 'Create failed';
+                ybMsg((d && d.error) || 'Create failed');
+                ybLoadDrafts();
             }
         });
     }
 
-    function ybShowDrafts() {
+    function ybShowDrafts(view) {
         if (!draftsPanel) return;
         draftsPanel.classList.add('open');
-        if (draftsMsg) draftsMsg.textContent = '';
+        ybView(view || 'cfg');
         ybLoadDrafts();
     }
     function ybHideDrafts() {
         if (draftsPanel) draftsPanel.classList.remove('open');
     }
 
-    if (draftsToggle) {
-        draftsToggle.addEventListener('click', function(){
-            if (draftsPanel && draftsPanel.classList.contains('open')) ybHideDrafts();
-            else ybShowDrafts();
-        });
-    }
-    if (createDraftBtn) createDraftBtn.addEventListener('click', ybCreateDraft);
-    if (newDraftInput) newDraftInput.addEventListener('keypress', function(e){
-        if (e.key === 'Enter') { e.preventDefault(); ybCreateDraft(); }
+    // Buttons
+    if (draftsAdd) draftsAdd.addEventListener('click', ybStartCreate);
+    if (draftsCfg) draftsCfg.addEventListener('click', function(){
+        if (draftsPanel && draftsPanel.classList.contains('open')) ybHideDrafts();
+        else ybShowDrafts('cfg');
     });
+    ybOn('yb-cfg-back', 'click', ybHideDrafts);
+    ybOn('yb-open-all', 'click', function(){ ybView('all'); ybRenderAll(); });
+    ybOn('yb-all-back', 'click', function(){ ybView('cfg'); });
+    if (draftsSearch) draftsSearch.addEventListener('input', ybRenderAll);
+    if (createDraftBtn) createDraftBtn.addEventListener('click', function(){
+        ybCreateDraft(newDraftInput ? newDraftInput.value : '');
+    });
+    if (newDraftInput) newDraftInput.addEventListener('keypress', function(e){
+        if (e.key === 'Enter') { e.preventDefault(); ybCreateDraft(newDraftInput.value); }
+    });
+    document.addEventListener('keydown', function(e){
+        if (e.key === 'Escape' && draftsPanel && draftsPanel.classList.contains('open')) ybHideDrafts();
+    });
+
+    // Strip: mouse drag-to-scroll + wheel scrolls sideways (touch scrolls natively)
+    if (draftsStrip) {
+        var stripDown = false, stripMoved = false, stripX = 0, stripLeft = 0;
+        draftsStrip.addEventListener('mousedown', function(e){
+            if (e.button !== 0 || e.target.closest('input')) return;
+            stripDown = true;
+            stripMoved = false;
+            stripX = e.clientX;
+            stripLeft = draftsStrip.scrollLeft;
+        });
+        window.addEventListener('mousemove', function(e){
+            if (!stripDown) return;
+            var dx = e.clientX - stripX;
+            if (Math.abs(dx) > 4) {
+                stripMoved = true;
+                draftsStrip.classList.add('drag');
+            }
+            if (stripMoved) draftsStrip.scrollLeft = stripLeft - dx;
+        });
+        function stripEnd() {
+            if (!stripDown) return;
+            stripDown = false;
+            draftsStrip.classList.remove('drag');
+            setTimeout(function(){ stripMoved = false; }, 0);
+        }
+        window.addEventListener('mouseup', stripEnd);
+        document.addEventListener('mouseleave', stripEnd);
+        draftsStrip.addEventListener('click', function(e){
+            if (stripMoved) { e.stopPropagation(); e.preventDefault(); }
+        }, true);
+        draftsStrip.addEventListener('wheel', function(e){
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                draftsStrip.scrollLeft += e.deltaY;
+                e.preventDefault();
+            }
+        }, { passive: false });
+    }
 
     // Initialise the draft name / list
     ybLoadDrafts();
