@@ -823,6 +823,14 @@ const html = `<!DOCTYPE html>
         return String(v || '').trim().split(' ').filter(function(p){ return p.length; }).join(' ');
     }
 
+    // dr.name is the unique page id; dr.label is the name shown (may repeat across projects)
+    function ybLabel(id) {
+        for (var i = 0; i < ybDrafts.length; i++) {
+            if (ybDrafts[i].name === id) return ybDrafts[i].label || id;
+        }
+        return id;
+    }
+
     // Gentle, smooth label scaling: from 10 characters on the chip font shrinks by
     // only 0.12px per extra character (floor 8px) so long names fit a little better
     // before any ellipsis is needed. The slope is intentionally tiny.
@@ -857,9 +865,10 @@ const html = `<!DOCTYPE html>
         c.className = 'yb-chip' + (dr.active ? ' active' : '');
         c.dataset.name = dr.name;
         c.tabIndex = 0;
-        c.textContent = dr.name;
-        c.style.fontSize = ybChipFontSize(dr.name) + 'px';
-        c.title = (dr.active ? dr.name + ' (click to rename)' : dr.name) + ' · drag to reorder · right-click for options';
+        var shownName = dr.label || dr.name;
+        c.textContent = shownName;
+        c.style.fontSize = ybChipFontSize(shownName) + 'px';
+        c.title = (dr.active ? shownName + ' (click to rename)' : shownName) + ' · drag to reorder · right-click for options';
         c.addEventListener('click', function(e){
             if (ybSuppressChipClick) { ybSuppressChipClick = false; e.stopPropagation(); return; }
             if (dr.active) ybEditChip(c, dr.name);
@@ -945,7 +954,7 @@ const html = `<!DOCTYPE html>
         chip.textContent = '';
         var inp = document.createElement('input');
         inp.type = 'text';
-        inp.value = name;
+        inp.value = ybLabel(name);
         inp.maxLength = 64;
         inp.spellcheck = false;
         inp.setAttribute('autocomplete', 'off');
@@ -962,7 +971,7 @@ const html = `<!DOCTYPE html>
             if (done) return;
             done = true;
             var v = ybClean(inp.value);
-            if (save && v && v !== name) ybRenameDraft(name, v);
+            if (save && v && v !== ybLabel(name)) ybRenameDraft(name, v);
             else ybRenderStrip();
         }
         gear.addEventListener('mousedown', function(e){ e.preventDefault(); e.stopPropagation(); });
@@ -988,7 +997,7 @@ const html = `<!DOCTYPE html>
         if (ybCreating || !draftsStrip) return;
         ybCreating = true;
         var used = {};
-        ybDrafts.forEach(function(d){ used[d.name] = 1; });
+        ybDrafts.forEach(function(d){ used[String(d.label || d.name).toLowerCase()] = 1; });
         var n = 1;
         while (used['draft-' + n]) n++;
         var chip = document.createElement('div');
@@ -1030,8 +1039,9 @@ const html = `<!DOCTYPE html>
         row.className = 'yb-row' + (dr.active ? ' active' : '');
         var name = document.createElement('span');
         name.className = 'yb-row-name';
-        name.textContent = dr.name;
-        name.title = dr.name;
+        row.dataset.name = dr.name;
+        name.textContent = dr.label || dr.name;
+        name.title = dr.label || dr.name;
         if (!dr.active) {
             name.addEventListener('click', function(){ ybSwitchDraft(dr.name); });
         }
@@ -1046,7 +1056,7 @@ const html = `<!DOCTYPE html>
             e.stopPropagation();
             var inp = document.createElement('input');
             inp.type = 'text';
-            inp.value = dr.name;
+            inp.value = dr.label || dr.name;
             inp.maxLength = 64;
             inp.spellcheck = false;
             row.replaceChild(inp, name);
@@ -1055,7 +1065,7 @@ const html = `<!DOCTYPE html>
                 if (done) return;
                 done = true;
                 var v = ybClean(inp.value);
-                if (save && v && v !== dr.name) ybRenameDraft(dr.name, v);
+                if (save && v && v !== (dr.label || dr.name)) ybRenameDraft(dr.name, v);
                 else ybRenderAll();
             }
             inp.addEventListener('keydown', function(ev){
@@ -1103,7 +1113,7 @@ const html = `<!DOCTYPE html>
         draftsList.innerHTML = '';
         var shown = 0;
         ybDrafts.forEach(function(dr){
-            if (q && dr.name.toLowerCase().indexOf(q) === -1) return;
+            if (q && String(dr.label || dr.name).toLowerCase().indexOf(q) === -1) return;
             shown++;
             draftsList.appendChild(ybRow(dr));
         });
@@ -1196,6 +1206,7 @@ const html = `<!DOCTYPE html>
             ybProjectId = d.project.id;
             ybMsg('Project ' + d.project.name + ' created');
             ybLoadDrafts(ybProjectId).then(function(){
+                if (ybProjectId !== d.project.id) return;
                 // fresh project: offer to name its first draft right away
                 if (!ybDrafts.length) ybStartCreate();
             });
@@ -1208,6 +1219,7 @@ const html = `<!DOCTYPE html>
         ybProjectId = v;
         ybRenderProjectSelect();
         ybLoadDrafts(v).then(function(){
+            if (ybProjectId !== v) return;
             if (!ybDrafts.length) {
                 ybMsg('No drafts in this project yet - press + to create one');
                 return;
@@ -1230,10 +1242,19 @@ const html = `<!DOCTYPE html>
         ybRenderProjectSelect();
     }
 
+    // Only the newest request may render: a late older answer would bring back old pages
+    var ybLoadSeq = 0;
+    var ybLoadPromise = null;
+
     function ybLoadDrafts(projectId) {
         var pid = (projectId === undefined) ? ybProjectId : projectId;
         var urlp = '/api/drafts' + (pid ? '?project=' + encodeURIComponent(pid) : '');
-        return ybApi(urlp).then(function(d){ if (d.__ok) ybRenderDrafts(d); });
+        var seq = ++ybLoadSeq;
+        ybLoadPromise = ybApi(urlp).then(function(d){
+            if (seq !== ybLoadSeq) return ybLoadPromise;
+            if (d.__ok) ybRenderDrafts(d);
+        });
+        return ybLoadPromise;
     }
 
     // ---------- Draft order (saved in the user json) ----------
@@ -1255,7 +1276,7 @@ const html = `<!DOCTYPE html>
         ybDrafts[j] = tmp;
         if (!ybCreating) ybRenderStrip();
         ybRenderAll();
-        ybMsg('Moved ' + name);
+        ybMsg('Moved ' + ybLabel(name));
         ybSaveOrder();
     }
 
@@ -1513,7 +1534,7 @@ const html = `<!DOCTYPE html>
         menu.style.visibility = 'hidden';
         var title = document.createElement('div');
         title.className = 'yb-qmenu-title';
-        title.textContent = dr.name;
+        title.textContent = dr.label || dr.name;
         menu.appendChild(title);
 
         var idx = -1, k;
@@ -1577,8 +1598,7 @@ const html = `<!DOCTYPE html>
         if (!draftsList) return;
         var rows = draftsList.querySelectorAll('.yb-row');
         for (var i = 0; i < rows.length; i++) {
-            var nm = rows[i].querySelector('.yb-row-name');
-            if (nm && nm.textContent === name) {
+            if (rows[i].dataset.name === name) {
                 if (rows[i].scrollIntoView) rows[i].scrollIntoView({ block: 'nearest' });
                 rows[i].classList.add('focus');
                 (function(row){
@@ -1602,14 +1622,15 @@ const html = `<!DOCTYPE html>
 
     function ybSwitchDraft(name) {
         if (!name || name === currentDraft) return;
-        ybMsg('Switching to ' + name + '...');
+        var shownName = ybLabel(name);
+        ybMsg('Switching to ' + shownName + '...');
         ybApi('/api/drafts/switch', { name: name }).then(function(d){
             if (d.__ok && d.success) {
                 localStorage.removeItem('chatHistory');
                 chatContent.innerHTML = '';
                 ybResetChatStream();
                 ybLoadDrafts();
-                ybMsg('Switched to ' + name);
+                ybMsg('Switched to ' + shownName);
                 ybHideDrafts();
             } else {
                 ybMsg((d && d.error) || 'Could not switch draft');
@@ -1621,7 +1642,7 @@ const html = `<!DOCTYPE html>
     // so even when only one draft exists it can be renamed directly.
     function ybRenameDraft(from, to) {
         to = ybClean(to);
-        if (!to || to === from) { ybRenderStrip(); ybRenderAll(); return Promise.resolve(); }
+        if (!to || to === ybLabel(from)) { ybRenderStrip(); ybRenderAll(); return Promise.resolve(); }
         return ybApi('/api/drafts/rename', { from: from, to: to }).then(function(d){
             ybMsg(d.__ok && d.success ? 'Renamed to ' + to : ((d && d.error) || 'Rename failed'));
             return ybLoadDrafts();
@@ -1629,8 +1650,9 @@ const html = `<!DOCTYPE html>
     }
 
     function ybDeleteDraft(name) {
+        var shownName = ybLabel(name);
         return ybApi('/api/drafts/delete', { name: name }).then(function(d){
-            ybMsg(d.__ok && d.success ? 'Deleted ' + name : ((d && d.error) || 'Delete failed'));
+            ybMsg(d.__ok && d.success ? 'Deleted ' + shownName : ((d && d.error) || 'Delete failed'));
             return ybLoadDrafts();
         });
     }
@@ -1654,6 +1676,10 @@ const html = `<!DOCTYPE html>
                 ybMsg((d && d.error) || 'Create failed');
                 ybLoadDrafts(ybProjectId);
             }
+        }, function(){
+            ybCreating = false;
+            ybMsg('Server unreachable');
+            ybRenderStrip();
         });
     }
 

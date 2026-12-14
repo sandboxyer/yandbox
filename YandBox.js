@@ -528,6 +528,8 @@ function normalizeMainDb(db) {
     }
     // draft (instance folder name) -> project id
     if (!isPlainObject(db.data.draftProject)) db.data.draftProject = {};
+    // draft (instance folder name = unique id) -> page name shown to the user
+    if (!isPlainObject(db.data.draftName)) db.data.draftName = {};
     return db;
 }
 
@@ -1787,7 +1789,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             const modeColor = modeColors[this.generationMode] || '\x1b[37m';
             
             const lines = [
-                ['Instance', '\x1b[36m' + path.basename(process.cwd()).substring(0, 30) + '\x1b[0m'],
+                ['Instance', '\x1b[36m' + draftLabel(path.basename(process.cwd())).substring(0, 30) + '\x1b[0m'],
                 ['Provider', providerDisplay],
                 ['Model', modelDisplay],
                 ['Mode', modeColor + this.generationMode.toUpperCase() + '\x1b[0m'],
@@ -2232,13 +2234,15 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 const requested = url.searchParams.get('project');
                 let projectId = null;
                 if (requested && projects.some(p => p.id === requested)) projectId = requested;
-                else if (company) projectId = draftProject[APP.name] || firstProjectId;
+                else if (company) projectId = projects.some(p => p.id === draftProject[APP.name]) ? draftProject[APP.name] : firstProjectId;
 
                 let drafts = listInstances().map(n => ({
                     name: n,
+                    label: draftLabel(n),
                     active: n === APP.name,
                     projectId: draftProject[n] || firstProjectId
                 }));
+                drafts.sort((a, b) => a.label.localeCompare(b.label));
                 // older drafts without an explicit project belong to the first project
                 if (company && projectId) drafts = drafts.filter(d => d.projectId === projectId);
                 // per-user saved draft order (users json); unknown drafts go last
@@ -2268,16 +2272,21 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                     try {
                         const name = String((b && b.name) || '').trim();
                         if (!name) return sendJson(res, 400, { error: 'Draft name required' });
-                        const r = await openInstance(name);
-                        if (!r.ok) return sendJson(res, 400, { error: r.error });
-                        // link the new draft (instance) to a project of the creator's company
-                        let projectId = null;
+                        const bad = validateInstanceName(name);
+                        if (bad) return sendJson(res, 400, { error: bad });
+                        const u = getSessionUser(req);
+                        // a new page is always a new instance: unique id, the name is only its label
+                        const id = newDraftId();
+                        mkdirSync(instanceDir(id), { recursive: true });
+                        let created = false;
                         try {
-                            const u = getSessionUser(req);
-                            if (u) {
-                                projectId = await mainDb.tx(db => {
-                                    const now = new Date().toISOString();
-                                    let company = db.companies.find(c => c.ownerId === u.id);
+                            const linked = await mainDb.tx(db => {
+                                const now = new Date().toISOString();
+                                let company = null;
+                                let project = null;
+                                // link the new draft (instance) to a project of the creator's company
+                                if (u) {
+                                    company = db.companies.find(c => c.ownerId === u.id);
                                     if (!company) {
                                         company = {
                                             id: crypto.randomUUID(),
@@ -2293,7 +2302,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                                     }
                                     if (!Array.isArray(company.projects)) company.projects = [];
                                     const wanted = String((b && b.projectId) || '');
-                                    let project = company.projects.find(p => p.id === wanted);
+                                    project = company.projects.find(p => p.id === wanted);
                                     if (!project) {
                                         if (company.projects.length) project = company.projects[0];
                                         else {
@@ -2301,14 +2310,30 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                                             company.projects.push(project);
                                         }
                                     }
-                                    if (!isPlainObject(db.data.draftProject)) db.data.draftProject = {};
-                                    db.data.draftProject[name] = project.id;
+                                }
+                                const projectId = project ? project.id : null;
+                                if (draftLabelTaken(db, company, projectId, name, id)) return { conflict: true };
+                                if (project) {
+                                    db.data.draftProject[id] = projectId;
                                     company.updatedAt = now;
-                                    return project.id;
+                                }
+                                db.data.draftName[id] = name;
+                                return { projectId };
+                            });
+                            if (linked.conflict) return sendJson(res, 409, { error: 'A page with that name already exists in this project' });
+                            const r = await openInstance(id);
+                            if (!r.ok) return sendJson(res, 400, { error: r.error });
+                            created = true;
+                            sendJson(res, 200, { success: true, name: id, label: name, active: APP.name, projectId: linked.projectId });
+                        } finally {
+                            if (!created) {
+                                rmSync(instanceDir(id), { recursive: true, force: true });
+                                mainDb.txSync(db => {
+                                    delete db.data.draftProject[id];
+                                    delete db.data.draftName[id];
                                 });
                             }
-                        } catch (linkErr) {}
-                        sendJson(res, 200, { success: true, name, active: APP.name, projectId });
+                        }
                     } catch (e) {
                         sendJson(res, 500, { error: e.message });
                     }
@@ -2322,6 +2347,10 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                     try {
                         const name = String((b && b.name) || '').trim();
                         if (!name) return sendJson(res, 400, { error: 'Draft name required' });
+                        // switching never creates a page (a stale chip must not bring back a deleted one)
+                        if (!validateInstanceName(name) && !existsSync(instanceDir(name))) {
+                            return sendJson(res, 404, { error: 'Draft not found' });
+                        }
                         const r = await openInstance(name);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
                         sendJson(res, 200, { success: true, name, active: APP.name });
@@ -2336,7 +2365,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 readJsonBody(req, (err, b) => {
                     if (err) return sendJson(res, 400, { error: err.message });
                     try {
-                        const r = renameDraft(String((b && b.from) || '').trim(), String((b && b.to) || '').trim());
+                        const r = renameDraft(String((b && b.from) || '').trim(), String((b && b.to) || '').trim(), (getSessionUser(req) || {}).id);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
                         sendJson(res, 200, { success: true });
                     } catch (e) {
@@ -2367,16 +2396,19 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                     try {
                         const u = getSessionUser(req);
                         if (!u) return sendJson(res, 401, { error: 'Not logged in' });
-                        const names = listInstances();
+                        const names = listInstances().sort((x, y) => draftLabel(x).localeCompare(draftLabel(y)));
                         const order = [];
                         (Array.isArray(b && b.order) ? b.order : []).forEach(n => {
                             const name = String(n);
                             if (names.includes(name) && !order.includes(name)) order.push(name);
                         });
-                        names.forEach(n => { if (!order.includes(n)) order.push(n); });
                         const saved = await mainDb.tx(db => {
                             const rec = db.users.find(x => x.id === u.id);
                             if (!rec) return DB_SKIP;
+                            // pages of the other projects keep their saved positions
+                            (Array.isArray(rec.draftOrder) ? rec.draftOrder : []).concat(names).forEach(n => {
+                                if (names.includes(n) && !order.includes(n)) order.push(n);
+                            });
                             rec.draftOrder = order;
                         });
                         if (saved === DB_SKIP) return sendJson(res, 404, { error: 'User not found' });
@@ -3009,19 +3041,19 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                 }
             }
 
-            writeFileSync('./main.html', finalHtml, 'utf8');
+            // everything goes to the draft that started the generation, not the one on screen
+            writeFileSync(path.join(dir, 'main.html'), finalHtml, 'utf8');
 
             // Add to chat history
-            this.addToChatHistory(message, currentHtml, finalHtml);
+            this.addToChatHistory(message, currentHtml, finalHtml, dir);
 
-            this.versions.push({
+            this._appendVersion(dir, {
                 timestamp: new Date().toLocaleString(),
                 request: message,
                 html: finalHtml
             });
-            this.saveVersions();
 
-            this.broadcastSSE({ type: 'update-html', html: finalHtml });
+            this._sendDraftEvent(dir, { type: 'update-html', html: finalHtml });
 
             if (!chatRes.writableEnded) {
                 chatRes.write(`data: ${JSON.stringify({ type: 'token', token: '✅ Page updated successfully!' })}\n\n`);
@@ -3503,7 +3535,7 @@ function menuInfoLines() {
     const y = APP.yandbox;
     const lines = [];
     lines.push('  \x1b[90mInstance\x1b[0m  ' + (APP.name
-        ? '\x1b[36m' + clip(APP.name, 28) + '\x1b[0m \x1b[90m· locked by this process\x1b[0m'
+        ? '\x1b[36m' + clip(draftLabel(APP.name), 28) + '\x1b[0m \x1b[90m· locked by this process\x1b[0m'
         : '\x1b[33mnone - press i to open or create one\x1b[0m'));
     if (y) {
         lines.push('  \x1b[90mCost    \x1b[0m  \x1b[31m$' + y.totalCost.toFixed(8) + '\x1b[0m \x1b[90mtotal ·\x1b[0m \x1b[31m$' +
@@ -3559,60 +3591,66 @@ function saveActiveDraft(name) {
     } catch (err) {}
 }
 
-// Rename a draft directory. The active draft (including the only one) can be renamed
-// too: the running process follows the renamed directory so the widget keeps working.
-function renameDraft(from, to) {
+// ---------- Page ids and names ----------
+// The folder name is the unique id of a page; the name shown to the user is a label.
+// Older folders have no label: their folder name is the label.
+function draftLabel(id) {
+    try {
+        const names = mainDb.load().data.draftName;
+        if (names && Object.hasOwn(names, id)) return names[id];
+    } catch (err) {}
+    return id;
+}
+
+// Label plus project name, to tell equal names apart in the terminal
+function draftTitle(id) {
+    let project = null;
+    try {
+        const db = mainDb.load();
+        const projectId = db.data.draftProject[id];
+        db.companies.forEach(c => c.projects.forEach(p => { if (p.id === projectId) project = p.name; }));
+    } catch (err) {}
+    return draftLabel(id) + (project ? ' · ' + project : '');
+}
+
+// Accept a folder id or a page name typed in the terminal
+function resolveDraftId(name) {
+    if (!name || existsSync(instanceDir(name))) return name;
+    return listInstances().find(id => draftLabel(id) === name) || name;
+}
+
+function newDraftId() {
+    return 'd-' + Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex');
+}
+
+// Names cannot repeat among the pages of ONE project (other projects are free to use them)
+function draftLabelTaken(db, company, projectId, label, selfId) {
+    const firstProjectId = company && company.projects.length ? company.projects[0].id : null;
+    const names = db.data.draftName;
+    const ids = new Set(listInstances().concat(Object.keys(names).filter(id => existsSync(instanceDir(id)))));
+    const wanted = label.toLowerCase();
+    return [...ids].some(id => id !== selfId &&
+        (db.data.draftProject[id] || firstProjectId) === projectId &&
+        String(Object.hasOwn(names, id) ? names[id] : id).toLowerCase() === wanted);
+}
+
+// Rename a page: only its label changes, the folder (id), lock, order and project stay.
+function renameDraft(from, to, userId) {
     const badFrom = validateInstanceName(from);
     if (badFrom) return { ok: false, error: badFrom };
     const badTo = validateInstanceName(to);
     if (badTo) return { ok: false, error: badTo };
-    if (from === to) return { ok: true };
-    const isActive = from === APP.name;
-    const src = instanceDir(from);
-    const dst = instanceDir(to);
-    if (!existsSync(src)) return { ok: false, error: 'Draft not found' };
-    if (APP.yandbox && APP.yandbox.generations && APP.yandbox.generations.has(src)) {
-        return { ok: false, error: 'A generation is in progress in this draft' };
-    }
-    if (existsSync(dst)) return { ok: false, error: 'A draft with that name already exists' };
-    if (!isActive) {
-        const owner = lockOwner(src);
-        if (owner) return { ok: false, error: 'Draft is in use by another process (PID ' + owner.pid + ')' };
-    }
+    if (!existsSync(instanceDir(from))) return { ok: false, error: 'Draft not found' };
     try {
-        renameSync(src, dst);
-        if (isActive) {
-            // follow the directory: update the process bookkeeping (no restart needed)
-            if (HELD_LOCKS.has(src)) { HELD_LOCKS.delete(src); HELD_LOCKS.add(dst); }
-            APP.name = to;
-            APP.dir = dst;
-            if (APP.yandbox) {
-                try { APP.yandbox.adoptRenamedDir(dst); } catch (err) {}
-            }
-            saveActiveDraft(to);
-        }
-        // keep the renamed draft in the same position of every user's saved order
-        try {
-            mainDb.txSync(db => {
-                let changed = false;
-                db.users.forEach(u => {
-                    if (Array.isArray(u.draftOrder)) {
-                        const i = u.draftOrder.indexOf(from);
-                        if (i !== -1) {
-                            u.draftOrder[i] = to;
-                            changed = true;
-                        }
-                    }
-                });
-                // the draft keeps the project it is linked to
-                if (isPlainObject(db.data.draftProject) && Object.prototype.hasOwnProperty.call(db.data.draftProject, from)) {
-                    db.data.draftProject[to] = db.data.draftProject[from];
-                    delete db.data.draftProject[from];
-                    changed = true;
-                }
-                return changed ? true : DB_SKIP;
-            });
-        } catch (err) {}
+        const result = mainDb.txSync(db => {
+            const own = db.data.draftProject[from] || null;
+            const company = db.companies.find(c => own ? c.projects.some(p => p.id === own) : c.ownerId === userId) || null;
+            const projectId = own || (company && company.projects.length ? company.projects[0].id : null);
+            if (draftLabelTaken(db, company, projectId, to, from)) return DB_SKIP;
+            db.data.draftName[from] = to;
+            return true;
+        });
+        if (result === DB_SKIP) return { ok: false, error: 'A page with that name already exists in this project' };
         return { ok: true };
     } catch (err) {
         return { ok: false, error: err.message };
@@ -3637,9 +3675,14 @@ function deleteDraft(name) {
         // unlink the draft from its project
         try {
             mainDb.txSync(db => {
-                if (!isPlainObject(db.data.draftProject) || !Object.prototype.hasOwnProperty.call(db.data.draftProject, name)) return DB_SKIP;
-                delete db.data.draftProject[name];
-                return true;
+                let changed = false;
+                for (const map of [db.data.draftProject, db.data.draftName]) {
+                    if (isPlainObject(map) && Object.prototype.hasOwnProperty.call(map, name)) {
+                        delete map[name];
+                        changed = true;
+                    }
+                }
+                return changed ? true : DB_SKIP;
             });
         } catch (err) {}
         return { ok: true };
@@ -3650,7 +3693,16 @@ function deleteDraft(name) {
 
 // Open (create) an instance directory and work there. First call starts YandBox,
 // later calls switch the running process, always holding ONE lock per directory.
-async function openInstance(name) {
+// Calls run one at a time so two quick create/switch requests cannot interleave.
+let OPEN_QUEUE = Promise.resolve();
+
+function openInstance(name) {
+    const run = OPEN_QUEUE.then(() => openInstanceNow(name));
+    OPEN_QUEUE = run.catch(() => {});
+    return run;
+}
+
+async function openInstanceNow(name) {
     const bad = validateInstanceName(name);
     if (bad) return { ok: false, error: bad };
     const dir = instanceDir(name);
@@ -3689,7 +3741,7 @@ async function actSwitchInstance() {
     if (APP.name && !names.includes(APP.name)) names.unshift(APP.name);
     names.forEach(name => {
         const owner = name === APP.name ? null : lockOwner(instanceDir(name));
-        let label = name;
+        let label = draftTitle(name);
         if (name === APP.name) label += '  ● current';
         else if (owner) label += '  ✖ in use (PID ' + owner.pid + ')';
         items.push({ label, value: name });
@@ -3711,10 +3763,11 @@ async function actSwitchInstance() {
         console.clear();
         name = ((await question('\x1b[36mNew instance name:\x1b[0m \x1b[90m> \x1b[0m')) || '').trim();
         if (!name) return;
+        name = resolveDraftId(name);
     }
     const res = await openInstance(name);
     if (res.ok) {
-        setNotice(res.same ? 'Already working in "' + name + '"' : 'Now working in "' + name + '"');
+        setNotice(res.same ? 'Already working in "' + draftLabel(name) + '"' : 'Now working in "' + draftLabel(name) + '"');
         return 'status';
     }
     setNotice(res.error, false);
@@ -3996,7 +4049,7 @@ function dbInstances() {
     }
     return DB_INST_CACHE.list.map(i =>
         (i.name === APP.name && y) ? { ...i, cost: y.totalCost, mode: y.generationMode, current: true } : i
-    );
+    ).map(i => ({ ...i, name: draftLabel(i.name) }));
 }
 
 // ---------- Admin tab "Database": browse, model, manage, backup / restore ----------
@@ -4354,7 +4407,7 @@ function dbUserDetailBody(w) {
     L.push(lab('CREATED') + dbG(dbDate(rec.createdAt)));
     L.push(lab('LAST LOGIN') + dbG(dbDate(rec.lastLoginAt)));
     L.push(lab('SESSIONS') + (rec.sessions ? '\x1b[32m' + rec.sessions + ' active\x1b[0m' : dbG('none')));
-    L.push(lab('DRAFT ORDER') + (draftOrder.length ? clip(draftOrder.join(', '), 50) : dbG('default (none saved)')));
+    L.push(lab('DRAFT ORDER') + (draftOrder.length ? clip(draftOrder.map(draftLabel).join(', '), 50) : dbG('default (none saved)')));
     L.push(sep);
     const insts = dbInstances();
     L.push(dbG('DRAFTS (' + insts.length + ')'));
@@ -4944,12 +4997,12 @@ async function parseArgs() {
     // No name (or keys/models) -> start in the config menu, where an instance can be opened.
     const instanceName = args.find(a => !a.startsWith('--') && !a.startsWith('sk-') && !RESERVED_NAMES.includes(a)) || null;
     const startInMenu = !instanceName || args.includes('keys') || args.includes('models');
-    const targetDir = instanceName ? instanceDir(instanceName) : process.cwd();
+    const targetDir = instanceName ? instanceDir(resolveDraftId(instanceName)) : process.cwd();
     if (instanceName && validateInstanceName(instanceName)) {
         console.log('\x1b[31m✗ ' + validateInstanceName(instanceName) + '\x1b[0m');
         process.exit(1);
     }
-    APP.startName = instanceName;
+    APP.startName = resolveDraftId(instanceName);
     APP.startInMenu = startInMenu;
     
     if (!saved.configs && saved.keys) {
