@@ -9,7 +9,7 @@ import PageRefiner from './._/PageRefiner.js';
 import SmallModel from './._/._/refiners/SmallModel.js';
 import os from 'os';
 import { fileURLToPath } from 'url';
-import { mkdirSync, openSync, closeSync, statSync, readdirSync } from 'fs';
+import { mkdirSync, openSync, closeSync, statSync, readdirSync, rmSync } from 'fs';
 import { renameSync } from 'fs';
 import crypto from 'crypto';
 
@@ -21,7 +21,7 @@ import crypto from 'crypto';
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GLOBAL_DIR = path.join(os.homedir(), '.yandbox');
 const GLOBAL_CONFIG_PATH = path.join(GLOBAL_DIR, 'yandbox-config.json');
-const INSTANCES_ROOT = process.cwd();
+const INSTANCES_ROOT = path.join(process.cwd(), 'drafts');
 const LOCK_FILE = '.yandbox.lock';
 const RESERVED_NAMES = ['new', 'reset', 'keys', 'models'];
 const HELD_LOCKS = new Set();
@@ -591,8 +591,10 @@ const AUTH_WIDGET_JS = `
 `;
 
 function injectAuthLayer(html, user) {
+    const domain = loadGlobalSaved().domain || null;
     const state = '<script>window.__YB_USER=' +
-        JSON.stringify(user ? { email: user.email } : null).replace(/</g, '\\u003c') + ';</script>';
+        JSON.stringify(user ? { email: user.email } : null).replace(/</g, '\\u003c') +
+        ';window.__YB_DOMAIN=' + JSON.stringify(domain).replace(/</g, '\\u003c') + ';</script>';
     const block = '<style id="yb-auth-style">' + AUTH_WIDGET_CSS + '</style>' + state + '<script>' + AUTH_WIDGET_JS + '</script>';
     const i = html.lastIndexOf('</body>');
     return i === -1 ? html + block : html.slice(0, i) + block + html.slice(i);
@@ -1323,6 +1325,76 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
             // Auth endpoints (register / login / logout / me) - users saved in the GLOBAL users json
             if (pathname.startsWith('/api/auth/') && handleAuthApi(req, res, pathname)) {
+                return;
+            }
+
+            // Draft (page) management used by the chat widget
+            if (pathname === '/api/drafts' && req.method === 'GET') {
+                const drafts = listInstances().map(n => ({ name: n, active: n === APP.name }));
+                sendJson(res, 200, { drafts, active: APP.name, domain: loadGlobalSaved().domain || null });
+                return;
+            }
+
+            if (pathname === '/api/drafts/create' && req.method === 'POST') {
+                readJsonBody(req, async (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    if (APP.yandbox && APP.yandbox.currentGeneration) return sendJson(res, 409, { error: 'A generation is in progress' });
+                    try {
+                        const name = String((b && b.name) || '').trim();
+                        if (!name) return sendJson(res, 400, { error: 'Draft name required' });
+                        const r = await openInstance(name);
+                        if (!r.ok) return sendJson(res, 400, { error: r.error });
+                        sendJson(res, 200, { success: true, name, active: APP.name });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            if (pathname === '/api/drafts/switch' && req.method === 'POST') {
+                readJsonBody(req, async (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    if (APP.yandbox && APP.yandbox.currentGeneration) return sendJson(res, 409, { error: 'A generation is in progress' });
+                    try {
+                        const name = String((b && b.name) || '').trim();
+                        if (!name) return sendJson(res, 400, { error: 'Draft name required' });
+                        const r = await openInstance(name);
+                        if (!r.ok) return sendJson(res, 400, { error: r.error });
+                        sendJson(res, 200, { success: true, name, active: APP.name });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            if (pathname === '/api/drafts/rename' && req.method === 'POST') {
+                readJsonBody(req, (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    try {
+                        const r = renameDraft(String((b && b.from) || '').trim(), String((b && b.to) || '').trim());
+                        if (!r.ok) return sendJson(res, 400, { error: r.error });
+                        sendJson(res, 200, { success: true });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            if (pathname === '/api/drafts/delete' && req.method === 'POST') {
+                readJsonBody(req, (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    if (APP.yandbox && APP.yandbox.currentGeneration) return sendJson(res, 409, { error: 'A generation is in progress' });
+                    try {
+                        const r = deleteDraft(String((b && b.name) || '').trim());
+                        if (!r.ok) return sendJson(res, 400, { error: r.error });
+                        sendJson(res, 200, { success: true });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
                 return;
             }
 
@@ -2433,6 +2505,54 @@ async function pickModel(provider, current, cfgName) {
     return pick ? pick.value : undefined;
 }
 
+// Save the active draft name to the global config (survives restarts)
+function saveActiveDraft(name) {
+    try {
+        const g = loadGlobalSaved();
+        g.activeDraft = name;
+        writeGlobalSaved(g);
+    } catch (err) {}
+}
+
+// Rename a draft directory (the active draft cannot be renamed)
+function renameDraft(from, to) {
+    const badFrom = validateInstanceName(from);
+    if (badFrom) return { ok: false, error: badFrom };
+    const badTo = validateInstanceName(to);
+    if (badTo) return { ok: false, error: badTo };
+    if (from === APP.name) return { ok: false, error: 'Switch away from this draft before renaming it' };
+    const src = instanceDir(from);
+    const dst = instanceDir(to);
+    if (!existsSync(src)) return { ok: false, error: 'Draft not found' };
+    if (existsSync(dst)) return { ok: false, error: 'A draft with that name already exists' };
+    const owner = lockOwner(src);
+    if (owner) return { ok: false, error: 'Draft is in use by another process (PID ' + owner.pid + ')' };
+    try {
+        renameSync(src, dst);
+        return { ok: true };
+    } catch (err) {
+        return { ok: false, error: err.message };
+    }
+}
+
+// Delete a draft directory (the active draft cannot be deleted)
+function deleteDraft(name) {
+    const bad = validateInstanceName(name);
+    if (bad) return { ok: false, error: bad };
+    if (name === APP.name) return { ok: false, error: 'Switch away from this draft before deleting it' };
+    const dir = instanceDir(name);
+    if (!existsSync(dir)) return { ok: false, error: 'Draft not found' };
+    const owner = lockOwner(dir);
+    if (owner) return { ok: false, error: 'Draft is in use by another process (PID ' + owner.pid + ')' };
+    try {
+        releaseLock(dir);
+        rmSync(dir, { recursive: true, force: true });
+        return { ok: true };
+    } catch (err) {
+        return { ok: false, error: err.message };
+    }
+}
+
 // Open (create) an instance directory and work there. First call starts YandBox,
 // later calls switch the running process, always holding ONE lock per directory.
 async function openInstance(name) {
@@ -2463,6 +2583,7 @@ async function openInstance(name) {
     APP.name = name;
     APP.dir = dir;
     if (prevDir) releaseLock(prevDir); // free the previous directory for other processes
+    saveActiveDraft(name);
     return { ok: true };
 }
 
@@ -2627,6 +2748,18 @@ async function actDeleteConfig() {
     setNotice('Configuration "' + pick.value + '" deleted');
 }
 
+async function actSetDomain() {
+    const g = loadGlobalSaved();
+    console.clear();
+    console.log('\x1b[36mCurrent client domain:\x1b[0m ' + (g.domain || '\x1b[90m(none)\x1b[0m'));
+    console.log('\x1b[90mUsed for login/register links and the pages created by the chat widget.\x1b[0m');
+    const d = ((await question('\x1b[36mClient domain (e.g. https://example.com), empty to clear:\x1b[0m \x1b[90m> \x1b[0m')) || '').trim();
+    const g2 = loadGlobalSaved();
+    g2.domain = d || null;
+    writeGlobalSaved(g2);
+    setNotice(d ? 'Client domain set to ' + d : 'Client domain cleared');
+}
+
 async function actQuit() {
     if (APP.yandbox && APP.yandbox.currentGeneration) {
         console.log('\n \x1b[33mA generation is in progress. Quit anyway? [y/N]\x1b[0m');
@@ -2684,7 +2817,7 @@ async function menuScreen() {
 }
 
 // ============ TERMINAL ADMIN DASHBOARD (real time: cost, users, configs, instances) ============
-const DB_TABS = ['Overview', 'Users', 'Configs', 'Instances', 'Costs'];
+const DB_TABS = ['Overview', 'Users', 'Configs', 'Drafts', 'Costs'];
 const DB_STATE = { tab: null, exitHook: false };
 const DB_INST_CACHE = { at: 0, list: [] };
 
@@ -2857,13 +2990,14 @@ function dbBody(tab, w) {
             L.push(lab('MODE') + mc + String(y.generationMode).toUpperCase() + '\x1b[0m' + dbG('   (this instance)'));
             L.push(lab('DOMAINS') + (y.allowedDomains.length ? clip(y.allowedDomains.join(', '), 50) : dbG('none')));
         }
+        L.push(lab('DOMAIN') + (saved.domain ? clip(saved.domain, 56) : dbG('none - press e to set the client domain')));
         L.push(lab('FILE') + dbG(clip(GLOBAL_CONFIG_PATH, 56)));
     } else if (tab === 3) {
         const insts = dbInstances();
         const maxCost = Math.max(0, ...insts.map(i => i.cost || 0));
         L.push(dbG('STATUS      NAME                    MODE       COST         '));
         L.push(sep);
-        if (!insts.length) L.push(dbG('No instances yet - press i to create one'));
+        if (!insts.length) L.push(dbG('No drafts yet - create one from the chat widget'));
         insts.forEach(i => {
             const st = i.current ? '\x1b[32m● current\x1b[0m' : (i.pid ? '\x1b[31m✖ PID ' + i.pid + '\x1b[0m' : dbG('○ free'));
             L.push(dbPad(st, 12) + clip(i.name, 22).padEnd(24) + dbG(String(i.mode).padEnd(11)) +
@@ -2871,7 +3005,7 @@ function dbBody(tab, w) {
         });
         L.push(sep);
         L.push(dbG('folder ') + clip(INSTANCES_ROOT, 56));
-        L.push(dbG('one process per instance - an instance in use by another process cannot be opened'));
+        L.push(dbG('drafts are created, switched, renamed and deleted from the chat widget'));
     } else {
         if (!y) {
             L.push('\x1b[33mNo instance open - press i to open or create one\x1b[0m');
@@ -2903,8 +3037,8 @@ function dbFooter(tab) {
     let own = '';
     if (tab === 0) own = dbK('g') + dbG(' mode  ') + dbK('c') + dbG(' clear chat history');
     else if (tab === 1) own = dbK('n') + dbG(' new  ') + dbK('p') + dbG(' password  ') + dbK('o') + dbG(' sign out  ') + dbK('d') + dbG(' delete');
-    else if (tab === 2) own = dbK('s') + dbG(' select  ') + dbK('m') + dbG(' model  ') + dbK('a') + dbG(' add  ') + dbK('d') + dbG(' delete  ') + dbK('g') + dbG(' mode');
-    else if (tab === 3) own = dbK('Enter') + dbG('/') + dbK('i') + dbG(' open or create instance');
+    else if (tab === 2) own = dbK('s') + dbG(' select  ') + dbK('m') + dbG(' model  ') + dbK('a') + dbG(' add  ') + dbK('d') + dbG(' delete  ') + dbK('g') + dbG(' mode  ') + dbK('e') + dbG(' domain');
+    else if (tab === 3) own = dbG('Drafts are created & switched from the chat widget');
     return own ? [own, nav] : [nav];
 }
 
@@ -3098,7 +3232,6 @@ async function dashboardScreen() {
         else if (k.name === 'left') DB_STATE.tab = (tab + n - 1) % n;
         else if (/^[1-5]$/.test(k.ch || '')) DB_STATE.tab = Number(k.ch) - 1;
         else if (k.name === 'q') await run(actQuit);
-        else if (k.name === 'i' || (tab === 3 && (k.name === 'return' || k.name === 'enter'))) await run(actSwitchInstance);
         else if (tab === 0) {
             if (k.name === 'g') await run(actCycleMode);
             else if (k.name === 'c') await run(actClearChat);
@@ -3113,6 +3246,7 @@ async function dashboardScreen() {
             else if (k.name === 'a') await run(actAddConfig);
             else if (k.name === 'd') await run(actDeleteConfig);
             else if (k.name === 'g') await run(actCycleMode);
+            else if (k.name === 'e') await run(actSetDomain);
         }
     }
 }
@@ -3121,23 +3255,42 @@ async function runApp(config) {
     APP.config = config;
     ['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(sig => process.on(sig, () => process.exit(0)));
 
-    if (APP.startName) {
-        const res = await openInstance(APP.startName);
-        if (!res.ok) {
-            console.log('\x1b[31m✗ ' + res.error + '\x1b[0m');
-            if (!process.stdin.isTTY) process.exit(1);
-            setNotice(res.error, false);
-            APP.startInMenu = true;
-        }
+    // Direct run starts the server in ONE draft (workspace). Drafts are created,
+    // switched, renamed and deleted from the chat widget (the terminal is admin only).
+    try { mkdirSync(INSTANCES_ROOT, { recursive: true }); } catch (err) {}
+
+    let startName = APP.startName;
+    if (!startName) {
+        const g = loadGlobalSaved();
+        startName = g.activeDraft || null;
+    }
+    if (!startName) {
+        const existing = listInstances();
+        startName = existing.length ? existing[0] : 'main';
     }
 
-    let screen = (APP.yandbox && !APP.startInMenu) ? 'status' : 'menu';
+    let res = await openInstance(startName);
+    if (!res.ok) {
+        const others = listInstances().filter(n => n !== startName);
+        for (const candidate of others) {
+            res = await openInstance(candidate);
+            if (res.ok) break;
+        }
+    }
+    if (!res.ok) {
+        res = await openInstance('main-' + Date.now().toString(36));
+    }
+    if (!res.ok) {
+        console.log('\x1b[31m✗ ' + res.error + '\x1b[0m');
+        if (!process.stdin.isTTY) process.exit(1);
+        setNotice(res.error, false);
+    }
+
     while (true) {
         try {
             await dashboardScreen();
         } catch (err) {
             setNotice(err.message, false);
-            screen = APP.yandbox ? 'status' : 'menu';
         }
     }
 }

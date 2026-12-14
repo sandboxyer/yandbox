@@ -159,6 +159,110 @@ const html = `<!DOCTYPE html>
         font-size: 14px;
         word-break: break-word;
     }
+
+    /* ---------- Drafts (pages) manager ---------- */
+    #yb-drafts-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 4px 12px 6px;
+        font-size: 12px;
+        gap: 8px;
+    }
+    #yb-draft-name {
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        opacity: 0.95;
+    }
+    #yb-drafts-toggle {
+        background: rgba(255,255,255,0.16);
+        border: 1px solid rgba(255,255,255,0.35);
+        color: #fff;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 3px 10px;
+        border-radius: 999px;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+    #yb-drafts-toggle:hover { background: rgba(255,255,255,0.3); }
+
+    #yb-drafts-panel {
+        position: absolute;
+        top: 62px;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        display: none;
+        flex-direction: column;
+        background: #0062cc;
+        color: #fff;
+        padding: 10px 12px;
+        z-index: 5;
+    }
+    #yb-drafts-panel.open { display: flex; }
+    #yb-drafts-list {
+        flex: 1;
+        overflow-y: auto;
+        margin-bottom: 8px;
+    }
+    .yb-draft-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 8px;
+        border-radius: 8px;
+        background: rgba(255,255,255,0.08);
+        margin-bottom: 5px;
+        font-size: 13px;
+    }
+    .yb-draft-row.active { background: rgba(255,255,255,0.22); font-weight: 600; }
+    .yb-draft-row .yb-draft-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+    .yb-draft-row.active .yb-draft-name { cursor: default; }
+    .yb-draft-row button {
+        background: rgba(255,255,255,0.16);
+        border: none;
+        color: #fff;
+        width: 24px;
+        height: 24px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-size: 12px;
+        line-height: 1;
+    }
+    .yb-draft-row button:hover { background: rgba(255,255,255,0.35); }
+    .yb-draft-current {
+        font-size: 10px;
+        text-transform: uppercase;
+        opacity: 0.8;
+        padding: 0 6px;
+    }
+    #yb-drafts-create {
+        display: flex;
+        gap: 6px;
+    }
+    #yb-new-draft-name {
+        flex: 1;
+        border: none;
+        border-radius: 8px;
+        padding: 8px;
+        font-size: 13px;
+        color: #333;
+        outline: none;
+    }
+    #yb-create-draft {
+        background: #003d80;
+        border: none;
+        color: #fff;
+        padding: 8px 12px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+    }
+    #yb-drafts-msg { font-size: 11px; min-height: 14px; margin-top: 6px; opacity: 0.9; }
 </style>
 </head>
 <body>
@@ -169,6 +273,18 @@ const html = `<!DOCTYPE html>
         <div id="chat-box-header">
             <span style="font-weight:bold;">Chat</span>
             <div id="close-icon"></div>
+        </div>
+        <div id="yb-drafts-bar">
+            <span id="yb-draft-name">draft</span>
+            <button id="yb-drafts-toggle" type="button">Drafts</button>
+        </div>
+        <div id="yb-drafts-panel">
+            <div id="yb-drafts-list"></div>
+            <div id="yb-drafts-create">
+                <input id="yb-new-draft-name" type="text" placeholder="new draft name" autocomplete="off">
+                <button id="yb-create-draft" type="button">Create</button>
+            </div>
+            <div id="yb-drafts-msg"></div>
         </div>
         <div id="chat-content"></div>
         <div id="chat-input-area">
@@ -187,6 +303,150 @@ const html = `<!DOCTYPE html>
     const chatContent = document.getElementById('chat-content');
     const chatInput = document.getElementById('chat-input');
     const sendButton = document.getElementById('send-button');
+
+    // ---------- Drafts (pages) manager ----------
+    const draftNameEl = document.getElementById('yb-draft-name');
+    const draftsToggle = document.getElementById('yb-drafts-toggle');
+    const draftsPanel = document.getElementById('yb-drafts-panel');
+    const draftsList = document.getElementById('yb-drafts-list');
+    const newDraftInput = document.getElementById('yb-new-draft-name');
+    const createDraftBtn = document.getElementById('yb-create-draft');
+    const draftsMsg = document.getElementById('yb-drafts-msg');
+    let currentDraft = '';
+
+    function ybApi(url, body) {
+        const opts = body
+            ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+            : { method: 'GET' };
+        return fetch(url, opts).then(function(r){
+            return r.json().catch(function(){ return {}; }).then(function(d){ d.__ok = r.ok; return d; });
+        });
+    }
+
+    function ybRenderDrafts(data) {
+        currentDraft = data.active || '';
+        if (draftNameEl) draftNameEl.textContent = currentDraft || 'draft';
+        if (!draftsList) return;
+        draftsList.innerHTML = '';
+        (data.drafts || []).forEach(function(dr) {
+            var row = document.createElement('div');
+            row.className = 'yb-draft-row' + (dr.active ? ' active' : '');
+            var name = document.createElement('span');
+            name.className = 'yb-draft-name';
+            name.textContent = dr.name;
+            if (!dr.active) {
+                name.addEventListener('click', function(){ ybSwitchDraft(dr.name); });
+            }
+            row.appendChild(name);
+            if (dr.active) {
+                var cur = document.createElement('span');
+                cur.className = 'yb-draft-current';
+                cur.textContent = 'active';
+                row.appendChild(cur);
+            } else {
+                var ren = document.createElement('button');
+                ren.type = 'button';
+                ren.textContent = '✎';
+                ren.title = 'Rename';
+                ren.addEventListener('click', function(e){ e.stopPropagation(); ybRenameDraft(dr.name); });
+                var del = document.createElement('button');
+                del.type = 'button';
+                del.textContent = '✕';
+                del.title = 'Delete';
+                del.addEventListener('click', function(e){ e.stopPropagation(); ybDeleteDraft(dr.name); });
+                row.appendChild(ren);
+                row.appendChild(del);
+            }
+            draftsList.appendChild(row);
+        });
+    }
+
+    function ybLoadDrafts() {
+        return ybApi('/api/drafts').then(function(d){ if (d.__ok) ybRenderDrafts(d); });
+    }
+
+    function ybSwitchDraft(name) {
+        if (!name || name === currentDraft) return;
+        if (draftsMsg) draftsMsg.textContent = 'Switching to ' + name + '...';
+        ybApi('/api/drafts/switch', { name: name }).then(function(d){
+            if (d.__ok && d.success) {
+                localStorage.removeItem('chatHistory');
+                chatContent.innerHTML = '';
+                ybLoadDrafts();
+                if (draftsMsg) draftsMsg.textContent = 'Switched to ' + name;
+                ybHideDrafts();
+            } else {
+                if (draftsMsg) draftsMsg.textContent = (d && d.error) || 'Could not switch draft';
+            }
+        });
+    }
+
+    function ybRenameDraft(name) {
+        var to = prompt('Rename draft "' + name + '" to:', name);
+        if (!to || !to.trim() || to.trim() === name) return;
+        ybApi('/api/drafts/rename', { from: name, to: to.trim() }).then(function(d){
+            if (d.__ok && d.success) {
+                ybLoadDrafts();
+                if (draftsMsg) draftsMsg.textContent = 'Renamed to ' + to.trim();
+            } else {
+                if (draftsMsg) draftsMsg.textContent = (d && d.error) || 'Rename failed';
+            }
+        });
+    }
+
+    function ybDeleteDraft(name) {
+        if (!confirm('Delete draft "' + name + '" and all its files?')) return;
+        ybApi('/api/drafts/delete', { name: name }).then(function(d){
+            if (d.__ok && d.success) {
+                ybLoadDrafts();
+                if (draftsMsg) draftsMsg.textContent = 'Deleted ' + name;
+            } else {
+                if (draftsMsg) draftsMsg.textContent = (d && d.error) || 'Delete failed';
+            }
+        });
+    }
+
+    function ybCreateDraft() {
+        var name = (newDraftInput && newDraftInput.value || '').trim();
+        if (!name) { if (draftsMsg) draftsMsg.textContent = 'Type a draft name'; return; }
+        if (draftsMsg) draftsMsg.textContent = 'Creating ' + name + '...';
+        ybApi('/api/drafts/create', { name: name }).then(function(d){
+            if (d.__ok && d.success) {
+                if (newDraftInput) newDraftInput.value = '';
+                localStorage.removeItem('chatHistory');
+                chatContent.innerHTML = '';
+                ybLoadDrafts();
+                if (draftsMsg) draftsMsg.textContent = 'Created & switched to ' + name;
+                ybHideDrafts();
+            } else {
+                if (draftsMsg) draftsMsg.textContent = (d && d.error) || 'Create failed';
+            }
+        });
+    }
+
+    function ybShowDrafts() {
+        if (!draftsPanel) return;
+        draftsPanel.classList.add('open');
+        if (draftsMsg) draftsMsg.textContent = '';
+        ybLoadDrafts();
+    }
+    function ybHideDrafts() {
+        if (draftsPanel) draftsPanel.classList.remove('open');
+    }
+
+    if (draftsToggle) {
+        draftsToggle.addEventListener('click', function(){
+            if (draftsPanel && draftsPanel.classList.contains('open')) ybHideDrafts();
+            else ybShowDrafts();
+        });
+    }
+    if (createDraftBtn) createDraftBtn.addEventListener('click', ybCreateDraft);
+    if (newDraftInput) newDraftInput.addEventListener('keypress', function(e){
+        if (e.key === 'Enter') { e.preventDefault(); ybCreateDraft(); }
+    });
+
+    // Initialise the draft name / list
+    ybLoadDrafts();
 
     // ---------- Constants ----------
     const ICON_SIZE = 40;
