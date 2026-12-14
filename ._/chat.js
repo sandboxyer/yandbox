@@ -23,7 +23,9 @@ const html = `<!DOCTYPE html>
         height: 100%;
         overflow: hidden;
         background: transparent !important;
-        font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
     }
 
     #chat-container {
@@ -33,7 +35,7 @@ const html = `<!DOCTYPE html>
         user-select: none;
     }
 
-    /* ---------- Minimised state: icon circle fills the 40x40 iframe ---------- */
+    /* ---------- Closed state: round message button ---------- */
     #chat-icon {
         position: absolute;
         top: 0;
@@ -41,36 +43,41 @@ const html = `<!DOCTYPE html>
         width: 100%;
         height: 100%;
         border-radius: 50%;
-        background-color: #007BFF;
+        background: linear-gradient(135deg, #5b7cff 0%, #2f4fe0 100%);
         display: flex;
         align-items: center;
         justify-content: center;
-        box-shadow: 0 2px 10px rgba(0,0,0,0.1);
         cursor: grab;
+        box-shadow: inset 0 1px 0 rgba(255,255,255,.4), inset 0 -3px 8px rgba(0,0,0,.15), 0 4px 12px rgba(47,79,224,.45);
+        transition: transform .15s ease, filter .15s ease;
     }
-    #chat-icon::before {
-        content: '';
-        width: 0;
-        height: 0;
-        border-left: 7px solid transparent;
-        border-right: 7px solid transparent;
-        border-bottom: 10px solid white;
-        transform: rotate(90deg);
+    #chat-icon:hover { transform: translateY(-1px); filter: brightness(1.06); }
+    #chat-icon:active { transform: scale(.96); }
+    #chat-icon svg {
+        width: 22px;
+        height: 22px;
+        display: block;
+        fill: none;
+        stroke: #ffffff;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
         pointer-events: none;
     }
 
-    /* ---------- Expanded chat box fills the 300x400 iframe ---------- */
+    /* ---------- Expanded panel: soft light surface ---------- */
     #chat-box {
         position: absolute;
         top: 0;
         left: 0;
         width: 100%;
         height: 100%;
-        background-color: #007BFF;
-        color: white;
-        border-radius: 15px;
-        box-shadow: 0 4px 6px rgba(0,0,0,0.1);
-        display: flex;
+        background: #ffffff;
+        color: #1e293b;
+        border-radius: 18px;
+        border: 1px solid #dbe3f0;
+        box-shadow: 0 18px 48px rgba(15,23,42,.22), 0 2px 8px rgba(15,23,42,.08);
+        display: none;
         flex-direction: column;
         overflow: hidden;
     }
@@ -79,71 +86,106 @@ const html = `<!DOCTYPE html>
         display: flex;
         justify-content: space-between;
         align-items: center;
-        padding: 10px 15px;
+        height: 52px;
+        padding: 0 12px 0 16px;
+        background: linear-gradient(135deg, #5b7cff 0%, #2f4fe0 100%);
+        color: #ffffff;
         cursor: grab;
+        flex-shrink: 0;
+    }
+    #chat-title-wrap {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        line-height: 1.2;
+    }
+    #chat-title {
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: .2px;
+    }
+    #chat-subtitle {
+        font-size: 10.5px;
+        font-weight: 500;
+        opacity: .82;
+        letter-spacing: .2px;
     }
 
     #close-icon {
-        width: 20px;
-        height: 20px;
         position: relative;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        flex-shrink: 0;
         cursor: pointer;
-        opacity: 0.8;
+        background: rgba(255,255,255,.16);
+        border: 1px solid rgba(255,255,255,.34);
+        transition: background .15s;
     }
-    #close-icon:hover { opacity: 1; }
+    #close-icon:hover { background: rgba(255,255,255,.3); }
     #close-icon::before, #close-icon::after {
         content: '';
         position: absolute;
-        width: 18px;
+        width: 12px;
         height: 2px;
-        background-color: white;
-        top: 9px;
-        left: 1px;
+        border-radius: 2px;
+        background: #ffffff;
+        top: 50%;
+        left: 50%;
         pointer-events: none;
     }
-    #close-icon::before { transform: rotate(45deg); }
-    #close-icon::after  { transform: rotate(-45deg); }
+    #close-icon::before { transform: translate(-50%,-50%) rotate(45deg); }
+    #close-icon::after  { transform: translate(-50%,-50%) rotate(-45deg); }
 
     #chat-content {
         flex: 1;
         overflow-y: auto;
-        padding: 0 15px 10px;
-        scrollbar-width: thin;
-        scrollbar-color: #0056b3 #007BFF;
+        padding: 14px;
+        background: #ffffff;
         cursor: auto;
+        scrollbar-width: thin;
+        scrollbar-color: #cbd5e1 transparent;
     }
     #chat-content::-webkit-scrollbar {
         width: 6px;
     }
     #chat-content::-webkit-scrollbar-track {
-        background: #007BFF;
+        background: transparent;
     }
     #chat-content::-webkit-scrollbar-thumb {
-        background: #0056b3;
+        background: #cbd5e1;
         border-radius: 3px;
     }
 
     #chat-input-area {
         display: flex;
         align-items: center;
-        background: white;
-        border-radius: 20px;
-        margin: 0 10px 10px;
-        padding: 5px;
+        gap: 8px;
+        padding: 10px 12px;
+        background: #f5f8fc;
+        border-top: 1px solid #eef2f9;
         cursor: auto;
+        flex-shrink: 0;
     }
     #chat-input {
         flex: 1;
-        border: none;
-        background: transparent;
-        padding: 10px;
-        font-size: 14px;
-        color: #333;
+        min-width: 0;
+        border: 1px solid #e2e8f2;
+        background: #ffffff;
+        padding: 9px 13px;
+        font-size: 13px;
+        color: #1e293b;
+        border-radius: 999px;
         outline: none;
+        transition: border-color .15s, box-shadow .15s;
     }
-    #chat-input::placeholder { color: #666; }
+    #chat-input:focus {
+        border-color: #5b7cff;
+        box-shadow: 0 0 0 3px rgba(91,124,255,.15);
+    }
+    #chat-input::placeholder { color: #94a3b8; }
     #send-button {
-        background: #007BFF;
+        background: linear-gradient(135deg, #5b7cff 0%, #2f4fe0 100%);
         border: none;
         color: #fff;
         width: 34px;
@@ -154,27 +196,38 @@ const html = `<!DOCTYPE html>
         cursor: pointer;
         padding: 0;
         flex-shrink: 0;
-        transition: filter 0.15s, transform 0.15s;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 4px 12px rgba(47,79,224,.4);
+        transition: filter 0.15s, transform 0.15s, opacity 0.15s, box-shadow 0.15s;
     }
-    #send-button:hover { filter: brightness(1.12); }
+    #send-button:hover { filter: brightness(1.08); }
     #send-button:active { transform: scale(0.92); }
-    #send-button:disabled { opacity: 0.5; cursor: default; }
+    #send-button:disabled { opacity: 0.45; cursor: default; box-shadow: none; }
 
     .chat-message {
-        background-color: #0056b3;
-        padding: 8px 12px;
-        margin: 5px 0;
-        border-radius: 20px;
-        font-size: 14px;
+        background: #eef2f9;
+        color: #1e293b;
+        padding: 9px 13px;
+        margin: 6px 0;
+        border-radius: 14px;
+        border: 1px solid #e6ebf4;
+        font-size: 13px;
+        line-height: 1.45;
         word-break: break-word;
+        cursor: auto;
     }
 
     /* ---------- Drafts (pages): 2-row chip strip + settings + manager ---------- */
     #yb-drafts-bar {
         display: flex;
         align-items: flex-start;
-        gap: 6px;
-        padding: 0 10px 8px 4px;
+        gap: 8px;
+        padding: 8px 12px 10px 14px;
+        background: #f5f8fc;
+        border-bottom: 1px solid #eef2f9;
+        flex-shrink: 0;
     }
     #yb-strip {
         position: relative;
@@ -203,19 +256,32 @@ const html = `<!DOCTYPE html>
         max-width: 96px;
         padding: 0 11px;
         border-radius: 999px;
-        background: rgba(255,255,255,0.14);
-        color: #fff;
+        background: #e6ecf7;
+        color: #475569;
         font-size: 12px;
+        font-weight: 500;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
         cursor: pointer;
         outline: none;
-        transition: background 0.15s, color 0.15s;
+        transition: background 0.15s, color 0.15s, transform 0.2s cubic-bezier(.2,.8,.2,1), box-shadow 0.2s, opacity 0.2s;
     }
-    .yb-chip:hover { background: rgba(255,255,255,0.28); }
-    .yb-chip.active { background: #fff; color: #007BFF; font-weight: 600; }
-    .yb-chip.edit { background: #fff; color: #1a1a1a; max-width: none; padding: 0 6px 0 10px; cursor: text; }
+    .yb-chip:hover { background: #dbe4f4; }
+    .yb-chip.active {
+        background: #3b5bff;
+        color: #ffffff;
+        font-weight: 600;
+        box-shadow: 0 3px 10px rgba(59,91,255,.35);
+    }
+    .yb-chip.edit {
+        background: #ffffff;
+        color: #1e293b;
+        max-width: none;
+        padding: 0 6px 0 10px;
+        cursor: text;
+        box-shadow: inset 0 0 0 1.5px #5b7cff;
+    }
     .yb-chip input {
         width: 96px;
         height: 26px;
@@ -233,8 +299,8 @@ const html = `<!DOCTYPE html>
         height: 26px;
         border: none;
         border-radius: 50%;
-        background: rgba(255,255,255,0.18);
-        color: #fff;
+        background: #e6ecf7;
+        color: #475569;
         font-size: 14px;
         line-height: 1;
         padding: 0;
@@ -243,21 +309,21 @@ const html = `<!DOCTYPE html>
         align-items: center;
         justify-content: center;
         flex-shrink: 0;
-        transition: background 0.15s, transform 0.15s;
+        transition: background 0.15s, transform 0.15s, color 0.15s;
     }
-    #yb-side button:hover, .yb-back:hover { background: rgba(255,255,255,0.34); }
+    #yb-side button:hover, .yb-back:hover { background: #dbe4f4; color: #1e293b; }
     #yb-side button:active, .yb-back:active { transform: scale(0.92); }
     #yb-add { font-size: 18px !important; }
 
     #yb-drafts-panel {
         position: absolute;
-        top: 42px;
+        top: 52px;
         left: 0;
         right: 0;
         bottom: 0;
         display: none;
-        background: #0a5fd0;
-        color: #fff;
+        background: #ffffff;
+        color: #1e293b;
         z-index: 5;
     }
     #yb-drafts-panel.open { display: flex; }
@@ -266,7 +332,7 @@ const html = `<!DOCTYPE html>
         flex: 1;
         min-height: 0;
         flex-direction: column;
-        padding: 6px 12px 12px;
+        padding: 10px 14px 14px;
     }
     .yb-view.on { display: flex; }
     .yb-p-head {
@@ -275,60 +341,66 @@ const html = `<!DOCTYPE html>
         gap: 8px;
         font-size: 13px;
         font-weight: 600;
-        margin-bottom: 10px;
+        color: #1e293b;
+        margin-bottom: 12px;
     }
     .yb-wide {
         display: flex;
         justify-content: space-between;
         align-items: center;
         width: 100%;
-        padding: 11px 14px;
-        border: none;
+        padding: 12px 14px;
+        border: 1px solid #e6ecf7;
         border-radius: 12px;
-        background: rgba(255,255,255,0.14);
-        color: #fff;
+        background: #f3f6fb;
+        color: #1e293b;
         font-size: 13px;
         text-align: left;
         cursor: pointer;
-        transition: background 0.15s;
+        transition: background 0.15s, border-color 0.15s;
     }
-    .yb-wide:hover { background: rgba(255,255,255,0.26); }
+    .yb-wide:hover { background: #eaf0fa; border-color: #dbe4f4; }
     #yb-search {
         flex: 1;
         min-width: 0;
-        height: 26px;
-        border: none;
+        height: 30px;
+        border: 1px solid #e2e8f2;
         border-radius: 999px;
         padding: 0 12px;
         font-size: 12px;
-        background: rgba(255,255,255,0.18);
-        color: #fff;
+        background: #f6f8fc;
+        color: #1e293b;
         outline: none;
         user-select: text;
         -webkit-user-select: text;
+        transition: border-color .15s, box-shadow .15s, background .15s;
     }
-    #yb-search::placeholder { color: rgba(255,255,255,0.65); }
+    #yb-search:focus { border-color: #5b7cff; box-shadow: 0 0 0 3px rgba(91,124,255,.13); background: #ffffff; }
+    #yb-search::placeholder { color: #94a3b8; }
     #yb-drafts-list {
         flex: 1;
         overflow-y: auto;
-        margin-bottom: 8px;
+        margin-bottom: 10px;
         scrollbar-width: thin;
-        scrollbar-color: rgba(255,255,255,0.35) transparent;
+        scrollbar-color: #cbd5e1 transparent;
     }
     .yb-row {
         display: flex;
         align-items: center;
         gap: 4px;
-        height: 32px;
+        height: 34px;
         padding: 0 6px 0 12px;
         border-radius: 10px;
-        background: rgba(255,255,255,0.08);
-        margin-bottom: 4px;
+        background: #f3f6fb;
+        border: 1px solid #eef2f9;
+        margin-bottom: 5px;
         font-size: 13px;
+        transition: background 0.15s, border-color 0.15s;
     }
-    .yb-row.active { background: rgba(255,255,255,0.22); font-weight: 600; }
-    .yb-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
-    .yb-row.active .yb-row-name { cursor: default; }
+    .yb-row:hover { background: #eaf0fa; }
+    .yb-row.active { background: #eaf0ff; border-color: #c7d6ff; font-weight: 600; }
+    .yb-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; color: #1e293b; }
+    .yb-row.active .yb-row-name { cursor: default; color: #2f4fe0; }
     .yb-row input {
         flex: 1;
         min-width: 0;
@@ -337,8 +409,10 @@ const html = `<!DOCTYPE html>
         border-radius: 6px;
         padding: 0 8px;
         font-size: 13px;
-        color: #222;
+        color: #1e293b;
         outline: none;
+        background: #ffffff;
+        box-shadow: inset 0 0 0 1.5px #5b7cff;
         user-select: text;
         -webkit-user-select: text;
     }
@@ -348,55 +422,63 @@ const html = `<!DOCTYPE html>
         border: none;
         border-radius: 999px;
         background: transparent;
-        color: #fff;
+        color: #64748b;
         font-size: 12px;
         line-height: 1;
-        opacity: 0.75;
+        opacity: 0.9;
         cursor: pointer;
-        transition: background 0.15s, opacity 0.15s;
+        transition: background 0.15s, opacity 0.15s, color 0.15s;
     }
-    .yb-rb:hover { background: rgba(255,255,255,0.25); opacity: 1; }
-    .yb-rb.warn { background: #e5484d; opacity: 1; padding: 0 9px; font-size: 11px; }
-    .yb-rb:disabled { opacity: 0.2; cursor: default; background: transparent; }
-    .yb-empty { text-align: center; font-size: 12px; opacity: 0.7; padding: 16px 0; }
+    .yb-rb:hover { background: #dbe4f4; opacity: 1; color: #1e293b; }
+    .yb-rb.warn { background: #e5484d; color: #fff; opacity: 1; padding: 0 9px; font-size: 11px; }
+    .yb-rb:disabled { opacity: 0.3; cursor: default; background: transparent; color: #94a3b8; }
+    .yb-empty { text-align: center; font-size: 12px; color: #94a3b8; padding: 16px 0; }
     #yb-drafts-create { display: flex; gap: 6px; }
     #yb-new-draft-name {
         flex: 1;
         min-width: 0;
-        height: 30px;
-        border: none;
+        height: 32px;
+        border: 1px solid #e2e8f2;
         border-radius: 999px;
         padding: 0 12px;
         font-size: 13px;
-        color: #333;
+        color: #1e293b;
         outline: none;
+        background: #f6f8fc;
         user-select: text;
         -webkit-user-select: text;
+        transition: border-color .15s, box-shadow .15s, background .15s;
     }
+    #yb-new-draft-name:focus { border-color: #5b7cff; box-shadow: 0 0 0 3px rgba(91,124,255,.13); background: #ffffff; }
     #yb-create-draft {
-        width: 30px;
-        height: 30px;
+        width: 32px;
+        height: 32px;
         border: none;
         border-radius: 50%;
-        background: #fff;
-        color: #007BFF;
+        background: linear-gradient(135deg, #5b7cff 0%, #2f4fe0 100%);
+        color: #fff;
         font-size: 18px;
         line-height: 1;
         padding: 0;
         cursor: pointer;
         flex-shrink: 0;
-        transition: transform 0.15s;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 4px 12px rgba(47,79,224,.35);
+        transition: transform 0.15s, filter 0.15s;
     }
+    #yb-create-draft:hover { filter: brightness(1.08); }
     #yb-create-draft:active { transform: scale(0.92); }
     #yb-drafts-msg {
         position: absolute;
         left: 12px;
         right: 12px;
-        bottom: 60px;
-        background: rgba(0,0,0,0.72);
+        bottom: 70px;
+        background: #1e293b;
         color: #fff;
         font-size: 12px;
-        padding: 7px 12px;
+        padding: 8px 14px;
         border-radius: 999px;
         text-align: center;
         opacity: 0;
@@ -404,19 +486,17 @@ const html = `<!DOCTYPE html>
         transition: opacity 0.2s, transform 0.2s;
         pointer-events: none;
         z-index: 9;
+        box-shadow: 0 8px 22px rgba(15,23,42,.3);
     }
     #yb-drafts-msg.show { opacity: 1; transform: none; }
 
     /* ---------- Chip drag-to-reorder + manage button on the edit chip ---------- */
-    .yb-chip {
-        transition: background 0.15s, color 0.15s, transform 0.2s cubic-bezier(.2,.8,.2,1), box-shadow 0.2s, opacity 0.2s;
-    }
     .yb-chip.dragging {
         transition: box-shadow 0.2s, opacity 0.2s, background 0.15s, color 0.15s;
         opacity: 1;
-        background: #fff;
-        color: #007BFF;
-        box-shadow: 0 10px 22px rgba(0,0,0,.35);
+        background: #3b5bff;
+        color: #ffffff;
+        box-shadow: 0 12px 26px rgba(47,79,224,.45);
         z-index: 5;
         pointer-events: none;
         cursor: grabbing;
@@ -432,8 +512,8 @@ const html = `<!DOCTYPE html>
         height: 20px;
         border: none;
         border-radius: 50%;
-        background: #eef3fc;
-        color: #007BFF;
+        background: #e6ecf7;
+        color: #3b5bff;
         padding: 0;
         display: flex;
         align-items: center;
@@ -441,7 +521,7 @@ const html = `<!DOCTYPE html>
         cursor: pointer;
         transition: background 0.15s;
     }
-    .yb-chip .yb-gear:hover { background: #dbe8fb; }
+    .yb-chip .yb-gear:hover { background: #dbe4f4; }
     .yb-chip .yb-gear:active { transform: scale(0.92); }
     .yb-chip .yb-gear svg {
         width: 12px;
@@ -455,8 +535,8 @@ const html = `<!DOCTYPE html>
         pointer-events: none;
     }
     .yb-row.focus {
-        background: rgba(255,255,255,0.32);
-        box-shadow: inset 0 0 0 1px rgba(255,255,255,0.85);
+        background: #eaf0ff;
+        box-shadow: inset 0 0 0 1.5px #5b7cff;
     }
 
     /* ---------- Quick config menu (right-click / long-press on a draft chip) ---------- */
@@ -464,17 +544,18 @@ const html = `<!DOCTYPE html>
         position: fixed;
         width: 168px;
         background: #fff;
-        color: #1a1a1a;
+        color: #1e293b;
+        border: 1px solid #e6ecf7;
         border-radius: 12px;
-        box-shadow: 0 10px 30px rgba(0,0,0,.35);
+        box-shadow: 0 12px 34px rgba(15,23,42,.28);
         padding: 6px;
         z-index: 50;
-        font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     }
     .yb-qmenu .yb-qmenu-title {
         font-size: 11px;
         font-weight: 700;
-        color: #6b7b96;
+        color: #64748b;
         padding: 4px 8px 6px;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -489,10 +570,11 @@ const html = `<!DOCTYPE html>
         border-radius: 8px;
         padding: 8px;
         font-size: 12.5px;
-        color: #1a1a1a;
+        color: #1e293b;
         cursor: pointer;
+        transition: background 0.12s;
     }
-    .yb-qmenu button:hover { background: #eef3fc; }
+    .yb-qmenu button:hover { background: #eef2f9; }
     .yb-qmenu button:disabled { opacity: .35; cursor: default; background: transparent; }
     .yb-qmenu button.danger { color: #d93a3a; }
     .yb-qmenu button.danger:hover { background: #fdecec; }
@@ -501,11 +583,16 @@ const html = `<!DOCTYPE html>
 <body>
 
 <div id="chat-container">
-    <div id="chat-icon"></div>
+    <div id="chat-icon">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+    </div>
     <div id="chat-box">
         <div id="chat-box-header">
-            <span style="font-weight:bold;">Chat</span>
-            <div id="close-icon"></div>
+            <div id="chat-title-wrap">
+                <span id="chat-title">Chat</span>
+                <span id="chat-subtitle">YandBox Assistant</span>
+            </div>
+            <div id="close-icon" title="Close"></div>
         </div>
         <div id="yb-drafts-bar">
             <div id="yb-strip"></div>
