@@ -10,6 +10,8 @@ import SmallModel from './._/._/refiners/SmallModel.js';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import { mkdirSync, openSync, closeSync, statSync, readdirSync } from 'fs';
+import { renameSync } from 'fs';
+import crypto from 'crypto';
 
 // ============ GLOBAL CONFIG, INSTANCES AND LOCKS ============
 // Keys / configurations are GLOBAL (one file shared by every instance).
@@ -190,6 +192,410 @@ function listInstances() {
             .map(d => d.name);
     } catch (err) {}
     return names.sort();
+}
+
+// ============ GLOBAL AUTH (users saved in ONE json at system level) ============
+const USERS_PATH = path.join(GLOBAL_DIR, 'yandbox-users.json');
+const SESSION_COOKIE = 'yb_session';
+const SESSION_TTL = 30 * 24 * 3600 * 1000;
+const AUTH_FAILS = new Map();
+
+// Returns { users, sessions }. A missing file is an empty db; a corrupt file THROWS (never overwritten by mistake)
+function loadUsersDb() {
+    if (!existsSync(USERS_PATH)) return { users: [], sessions: {} };
+    const db = JSON.parse(readFileSync(USERS_PATH, 'utf8'));
+    return {
+        users: Array.isArray(db.users) ? db.users : [],
+        sessions: db.sessions && typeof db.sessions === 'object' ? db.sessions : {}
+    };
+}
+
+function saveUsersDb(db) {
+    mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
+    const tmp = USERS_PATH + '.' + process.pid + '.tmp';
+    writeFileSync(tmp, JSON.stringify(db, null, 2), { mode: 0o600 });
+    renameSync(tmp, USERS_PATH);
+}
+
+function sha(s) {
+    return crypto.createHash('sha256').update(String(s)).digest('hex');
+}
+
+function hashPassword(pw, salt) {
+    salt = salt || crypto.randomBytes(16).toString('hex');
+    return { salt, hash: crypto.scryptSync(String(pw), salt, 64).toString('hex') };
+}
+
+function verifyPassword(pw, user) {
+    try {
+        const h = crypto.scryptSync(String(pw), user.salt, 64);
+        const b = Buffer.from(user.hash, 'hex');
+        return b.length === h.length && crypto.timingSafeEqual(h, b);
+    } catch (err) {
+        return false;
+    }
+}
+
+function normalizeEmail(email) {
+    const e = String(email || '').trim().toLowerCase();
+    if (e.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return null;
+    return e;
+}
+
+function checkPassword(pw) {
+    if (typeof pw !== 'string' || pw.length < 8) return 'Password must have at least 8 characters';
+    if (pw.length > 200) return 'Password is too long';
+    return null;
+}
+
+function parseCookies(req) {
+    const out = {};
+    String(req.headers.cookie || '').split(';').forEach(p => {
+        const i = p.indexOf('=');
+        if (i > 0) {
+            try { out[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim()); } catch (err) {}
+        }
+    });
+    return out;
+}
+
+function sessionCookie(token) {
+    return SESSION_COOKIE + '=' + token + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL / 1000);
+}
+
+function clearSessionCookie() {
+    return SESSION_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0';
+}
+
+function createSession(db, userId) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const now = Date.now();
+    for (const k of Object.keys(db.sessions)) {
+        if (!db.sessions[k] || db.sessions[k].expires < now) delete db.sessions[k];
+    }
+    db.sessions[sha(token)] = { userId, created: new Date(now).toISOString(), expires: now + SESSION_TTL };
+    return token;
+}
+
+// { id, email } of the logged user of this request, or null
+function getSessionUser(req) {
+    try {
+        const token = parseCookies(req)[SESSION_COOKIE];
+        if (!token) return null;
+        const db = loadUsersDb();
+        const s = db.sessions[sha(token)];
+        if (!s || s.expires < Date.now()) return null;
+        const u = db.users.find(x => x.id === s.userId);
+        return u ? { id: u.id, email: u.email } : null;
+    } catch (err) {
+        return null;
+    }
+}
+
+function rateBlocked(key) {
+    const r = AUTH_FAILS.get(key);
+    if (!r) return false;
+    if (Date.now() - r.first > 10 * 60 * 1000) {
+        AUTH_FAILS.delete(key);
+        return false;
+    }
+    return r.count >= 10;
+}
+
+function rateFail(key) {
+    const r = AUTH_FAILS.get(key);
+    if (!r || Date.now() - r.first > 10 * 60 * 1000) AUTH_FAILS.set(key, { count: 1, first: Date.now() });
+    else r.count++;
+}
+
+function sendJson(res, code, obj, headers) {
+    res.writeHead(code, Object.assign({ 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }, headers || {}));
+    res.end(JSON.stringify(obj));
+}
+
+function readJsonBody(req, cb) {
+    let body = '';
+    let tooBig = false;
+    req.on('data', chunk => {
+        body += chunk;
+        if (body.length > 20000) {
+            tooBig = true;
+            req.destroy();
+        }
+    });
+    req.on('end', () => {
+        if (tooBig) return cb(new Error('Request too large'));
+        try { cb(null, JSON.parse(body || '{}')); } catch (err) { cb(new Error('Invalid request')); }
+    });
+    req.on('error', () => {});
+}
+
+// Returns true when the request was an auth endpoint (and was answered)
+function handleAuthApi(req, res, pathname) {
+    const ip = (req.socket && req.socket.remoteAddress) || '';
+
+    if (pathname === '/api/auth/me' && req.method === 'GET') {
+        const u = getSessionUser(req);
+        sendJson(res, 200, { authenticated: !!u, user: u ? { email: u.email } : null });
+        return true;
+    }
+
+    if (pathname === '/api/auth/logout' && req.method === 'POST') {
+        try {
+            const token = parseCookies(req)[SESSION_COOKIE];
+            if (token) {
+                const db = loadUsersDb();
+                if (db.sessions[sha(token)]) {
+                    delete db.sessions[sha(token)];
+                    saveUsersDb(db);
+                }
+            }
+        } catch (err) {}
+        sendJson(res, 200, { success: true }, { 'Set-Cookie': clearSessionCookie() });
+        return true;
+    }
+
+    if (pathname === '/api/auth/register' && req.method === 'POST') {
+        readJsonBody(req, (err, b) => {
+            if (err) return sendJson(res, 400, { error: err.message });
+            const key = ip + '|register';
+            if (rateBlocked(key)) return sendJson(res, 429, { error: 'Too many attempts. Try again in a few minutes.' });
+            const email = normalizeEmail(b.email);
+            const pw = typeof b.password === 'string' ? b.password : '';
+            const pw2 = typeof b.password2 === 'string' ? b.password2 : '';
+            if (!email) { rateFail(key); return sendJson(res, 400, { error: 'Enter a valid email' }); }
+            const pe = checkPassword(pw);
+            if (pe) { rateFail(key); return sendJson(res, 400, { error: pe }); }
+            if (pw !== pw2) { rateFail(key); return sendJson(res, 400, { error: 'Passwords do not match' }); }
+            try {
+                const db = loadUsersDb();
+                if (db.users.some(u => u.email === email)) {
+                    rateFail(key);
+                    return sendJson(res, 409, { error: 'This email is already registered' });
+                }
+                const { salt, hash } = hashPassword(pw);
+                const now = new Date().toISOString();
+                const user = { id: crypto.randomUUID(), email, salt, hash, createdAt: now, lastLoginAt: now };
+                db.users.push(user);
+                const token = createSession(db, user.id);
+                saveUsersDb(db);
+                sendJson(res, 200, { success: true, user: { email } }, { 'Set-Cookie': sessionCookie(token) });
+            } catch (e) {
+                sendJson(res, 500, { error: 'Could not save the user' });
+            }
+        });
+        return true;
+    }
+
+    if (pathname === '/api/auth/login' && req.method === 'POST') {
+        readJsonBody(req, (err, b) => {
+            if (err) return sendJson(res, 400, { error: err.message });
+            const email = normalizeEmail(b.email);
+            const pw = typeof b.password === 'string' ? b.password : '';
+            const key = ip + '|login|' + (email || '');
+            if (rateBlocked(key)) return sendJson(res, 429, { error: 'Too many attempts. Try again in a few minutes.' });
+            try {
+                const db = loadUsersDb();
+                const user = email ? db.users.find(u => u.email === email) : null;
+                const ok = user ? verifyPassword(pw, user) : (hashPassword(pw, '00000000000000000000000000000000'), false);
+                if (!ok) {
+                    rateFail(key);
+                    return sendJson(res, 401, { error: 'Invalid email or password' });
+                }
+                AUTH_FAILS.delete(key);
+                user.lastLoginAt = new Date().toISOString();
+                const token = createSession(db, user.id);
+                saveUsersDb(db);
+                sendJson(res, 200, { success: true, user: { email: user.email } }, { 'Set-Cookie': sessionCookie(token) });
+            } catch (e) {
+                sendJson(res, 500, { error: 'Could not read the users' });
+            }
+        });
+        return true;
+    }
+
+    return false;
+}
+
+// ---------- Auth layer injected in the chat widget page (chat.html on disk is NOT modified) ----------
+// Performance: no blur filters, no backdrop-filter, no masks. Only transform animations (GPU compositor).
+const AUTH_WIDGET_CSS = `
+#yb-auth{position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147483647;display:flex;overflow:auto;background:#f3f7ff;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f1b33}
+#yb-auth .yb-bg{position:fixed;top:0;right:0;bottom:0;left:0;overflow:hidden;pointer-events:none;contain:paint}
+#yb-auth .yb-bg i{position:absolute;display:block;border-radius:50%;will-change:transform;backface-visibility:hidden;transform:translate3d(0,0,0)}
+#yb-auth .yb-bg .b1{width:60vmax;height:60vmax;left:-20vmax;top:-22vmax;background:radial-gradient(circle,rgba(47,128,255,.34) 0,rgba(47,128,255,0) 68%);animation:ybF1 40s ease-in-out infinite alternate}
+#yb-auth .yb-bg .b2{width:64vmax;height:64vmax;right:-24vmax;bottom:-26vmax;background:radial-gradient(circle,rgba(110,165,255,.38) 0,rgba(110,165,255,0) 68%);animation:ybF2 52s ease-in-out infinite alternate}
+#yb-auth .yb-bg .b3{width:44vmax;height:44vmax;left:38%;top:40%;background:radial-gradient(circle,rgba(90,150,255,.22) 0,rgba(90,150,255,0) 68%);animation:ybF3 60s ease-in-out infinite alternate}
+#yb-auth .yb-grid{position:absolute;top:-30px;right:-30px;bottom:-30px;left:-30px;background-image:radial-gradient(rgba(23,105,255,.18) 1.2px,transparent 1.4px);background-size:30px 30px;will-change:transform;transform:translate3d(0,0,0);animation:ybGrid 30s linear infinite}
+@keyframes ybF1{from{transform:translate3d(0,0,0)}to{transform:translate3d(14vmax,10vmax,0)}}
+@keyframes ybF2{from{transform:translate3d(0,0,0)}to{transform:translate3d(-12vmax,-9vmax,0)}}
+@keyframes ybF3{from{transform:translate3d(0,0,0)}to{transform:translate3d(-14vmax,8vmax,0)}}
+@keyframes ybGrid{from{transform:translate3d(0,0,0)}to{transform:translate3d(30px,30px,0)}}
+@keyframes ybIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes ybSpin{to{transform:rotate(360deg)}}
+@keyframes ybShake{0%,100%{transform:translateX(0)}20%{transform:translateX(-7px)}40%{transform:translateX(6px)}60%{transform:translateX(-4px)}80%{transform:translateX(3px)}}
+#yb-auth .yb-card{position:relative;margin:auto;width:340px;max-width:calc(100% - 32px);background:rgba(255,255,255,.96);border:1px solid rgba(23,105,255,.12);border-radius:24px;padding:30px 28px 28px;box-shadow:0 24px 60px rgba(23,105,255,.14),0 2px 6px rgba(0,0,0,.04);animation:ybIn .5s ease-out}
+#yb-auth .yb-card.shake{animation:ybShake .4s ease}
+#yb-auth .yb-logo{display:flex;align-items:flex-end;justify-content:center;height:58px;margin-bottom:22px}
+#yb-auth .yb-logo span{font-size:56px;line-height:1;font-weight:800;color:#1769ff;letter-spacing:-2px}
+#yb-auth .yb-logo i{display:block;width:10px;height:10px;border-radius:50%;background:#1769ff;margin:0 0 7px 3px}
+#yb-auth .yb-tabs{position:relative;display:flex;background:#eef3fc;border-radius:14px;padding:4px;margin-bottom:20px}
+#yb-auth .yb-ind{position:absolute;top:4px;bottom:4px;left:4px;width:calc(50% - 4px);background:#fff;border-radius:10px;box-shadow:0 2px 8px rgba(23,105,255,.15);transition:transform .25s ease}
+#yb-auth .yb-tabs.reg .yb-ind{transform:translateX(100%)}
+#yb-auth .yb-tabs button{position:relative;z-index:1;flex:1;height:36px;background:transparent;border:0;border-radius:10px;font-size:13px;font-weight:600;color:#6b7b96;cursor:pointer}
+#yb-auth .yb-tabs button.on{color:#1769ff}
+#yb-auth label{display:block;font-size:12px;font-weight:600;color:#5b6b86;margin:12px 2px 6px}
+#yb-auth input{width:100%;height:44px;padding:0 14px;border:1.5px solid #dbe5f5;border-radius:12px;background:#f8faff;font-size:14px;color:#0f1b33;outline:none;user-select:text}
+#yb-auth input:focus{border-color:#1769ff;background:#fff;box-shadow:0 0 0 4px rgba(23,105,255,.12)}
+#yb-auth #yb-pw2w{display:none}
+#yb-auth #yb-pw2w.open{display:block}
+#yb-auth .yb-err{min-height:18px;font-size:12.5px;color:#d93a3a;margin:10px 2px 6px}
+#yb-auth .yb-go{position:relative;display:flex;align-items:center;justify-content:center;width:100%;height:46px;border:0;border-radius:14px;background:linear-gradient(135deg,#2f80ff,#1257e6);color:#fff;font-size:14px;font-weight:700;letter-spacing:.2px;cursor:pointer;box-shadow:0 8px 20px rgba(23,105,255,.35);transition:transform .12s,filter .12s}
+#yb-auth .yb-go:hover{transform:translateY(-1px);filter:brightness(1.06)}
+#yb-auth .yb-go:active{transform:scale(.98)}
+#yb-auth .yb-go.busy{pointer-events:none}
+#yb-auth .yb-go.busy span{opacity:0}
+#yb-auth .yb-go.busy::after{content:'';position:absolute;width:18px;height:18px;border:2px solid rgba(255,255,255,.4);border-top-color:#fff;border-radius:50%;animation:ybSpin .7s linear infinite}
+#yb-logout{background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);color:#fff;font-size:11px;font-weight:600;padding:3px 10px;border-radius:999px;cursor:pointer}
+#yb-logout:hover{background:rgba(255,255,255,.3)}
+@media (prefers-reduced-motion:reduce){#yb-auth .yb-bg i,#yb-auth .yb-grid{animation:none}}
+`;
+
+const AUTH_WIDGET_JS = `
+(function(){
+  var U = window.__YB_USER || null;
+  function post(url, body){
+    return fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{}), credentials:'same-origin'})
+      .then(function(r){ return r.json().catch(function(){ return {}; }).then(function(d){ d.__ok = r.ok; return d; }); });
+  }
+
+  if (U) {
+    var header = document.getElementById('chat-box-header');
+    var close = document.getElementById('close-icon');
+    if (header && close) {
+      var wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;align-items:center;gap:10px';
+      var lb = document.createElement('button');
+      lb.id = 'yb-logout';
+      lb.type = 'button';
+      lb.textContent = 'Logout';
+      lb.title = 'Signed in as ' + U.email;
+      lb.addEventListener('click', function(e){
+        e.stopPropagation();
+        function done(){ location.reload(); }
+        post('/api/auth/logout').then(done, done);
+      });
+      header.appendChild(wrap);
+      wrap.appendChild(lb);
+      wrap.appendChild(close);
+    }
+    return;
+  }
+
+  var root = document.createElement('div');
+  root.id = 'yb-auth';
+  root.innerHTML =
+    '<div class="yb-bg"><i class="b1"></i><i class="b2"></i><i class="b3"></i><div class="yb-grid"></div></div>' +
+    '<div class="yb-card" id="yb-card">' +
+      '<div class="yb-logo"><span>Y</span><i></i></div>' +
+      '<div class="yb-tabs" id="yb-tabs"><div class="yb-ind"></div>' +
+        '<button type="button" data-m="login" class="on">Login</button>' +
+        '<button type="button" data-m="register">Register</button></div>' +
+      '<div>' +
+        '<label for="yb-email">Email</label>' +
+        '<input id="yb-email" type="email" autocomplete="email" placeholder="you@email.com">' +
+        '<label for="yb-pw">Password</label>' +
+        '<input id="yb-pw" type="password" autocomplete="current-password" placeholder="Your password">' +
+        '<div id="yb-pw2w"><label for="yb-pw2">Confirm password</label>' +
+        '<input id="yb-pw2" type="password" autocomplete="new-password" placeholder="Repeat your password"></div>' +
+        '<div class="yb-err" id="yb-err"></div>' +
+        '<button type="button" class="yb-go" id="yb-go"><span id="yb-golabel">Login</span></button>' +
+      '</div>' +
+    '</div>';
+  document.body.appendChild(root);
+
+  var mode = 'login', busy = false;
+  var card = document.getElementById('yb-card');
+  var tabs = document.getElementById('yb-tabs');
+  var email = document.getElementById('yb-email');
+  var pw = document.getElementById('yb-pw');
+  var pw2 = document.getElementById('yb-pw2');
+  var pw2w = document.getElementById('yb-pw2w');
+  var err = document.getElementById('yb-err');
+  var go = document.getElementById('yb-go');
+  var golabel = document.getElementById('yb-golabel');
+
+  function setMode(m){
+    mode = m;
+    var btns = tabs.querySelectorAll('button');
+    for (var i = 0; i < btns.length; i++) btns[i].className = (btns[i].getAttribute('data-m') === m) ? 'on' : '';
+    tabs.className = 'yb-tabs' + (m === 'register' ? ' reg' : '');
+    pw2w.className = (m === 'register') ? 'open' : '';
+    pw.setAttribute('autocomplete', m === 'register' ? 'new-password' : 'current-password');
+    golabel.textContent = (m === 'register') ? 'Create account' : 'Login';
+    err.textContent = '';
+  }
+
+  function fail(msg){
+    busy = false;
+    go.className = 'yb-go';
+    err.textContent = msg;
+    card.className = 'yb-card';
+    void card.offsetWidth;
+    card.className = 'yb-card shake';
+  }
+
+  function submit(){
+    if (busy) return;
+    var body = { email: email.value.trim(), password: pw.value };
+    if (!body.email || !pw.value) return fail('Fill in email and password');
+    if (mode === 'register') {
+      if (pw.value.length < 8) return fail('Password must have at least 8 characters');
+      if (pw.value !== pw2.value) return fail('Passwords do not match');
+      body.password2 = pw2.value;
+    }
+    busy = true;
+    err.textContent = '';
+    go.className = 'yb-go busy';
+    post('/api/auth/' + mode, body).then(function(d){
+      if (d.__ok && d.success) location.reload();
+      else fail(d.error || 'Something went wrong');
+    }, function(){ fail('Server unreachable'); });
+  }
+
+  tabs.addEventListener('click', function(e){
+    var m = e.target && e.target.getAttribute && e.target.getAttribute('data-m');
+    if (m && m !== mode) setMode(m);
+  });
+  go.addEventListener('click', submit);
+  [email, pw, pw2].forEach(function(el){
+    el.addEventListener('keydown', function(e){ if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+  });
+
+  // the widget frame takes the whole page while logged out (card centered), no close button
+  var placeTimer = null;
+  function place(){
+    try {
+      window.parent.postMessage({ type:'position', left:0, top:0, width:window.parent.innerWidth, height:window.parent.innerHeight }, '*');
+    } catch (e) {}
+  }
+  function placeSoon(){
+    if (placeTimer) return;
+    placeTimer = setTimeout(function(){ placeTimer = null; place(); }, 60);
+  }
+  place();
+  try { window.parent.addEventListener('resize', placeSoon); } catch (e) {}
+  window.addEventListener('resize', placeSoon);
+  setTimeout(function(){ email.focus(); }, 50);
+})();
+`;
+
+function injectAuthLayer(html, user) {
+    const state = '<script>window.__YB_USER=' +
+        JSON.stringify(user ? { email: user.email } : null).replace(/</g, '\\u003c') + ';</script>';
+    const block = '<style id="yb-auth-style">' + AUTH_WIDGET_CSS + '</style>' + state + '<script>' + AUTH_WIDGET_JS + '</script>';
+    const i = html.lastIndexOf('</body>');
+    return i === -1 ? html + block : html.slice(0, i) + block + html.slice(i);
 }
 
 class YandBox {
@@ -912,6 +1318,24 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             // Test connection endpoint
             if (pathname === '/api/test-connection' && req.method === 'GET') {
                 this.handleTestConnection(req, res);
+                return;
+            }
+
+            // Auth endpoints (register / login / logout / me) - users saved in the GLOBAL users json
+            if (pathname.startsWith('/api/auth/') && handleAuthApi(req, res, pathname)) {
+                return;
+            }
+
+            // Chat widget page: same chat.html, with the auth layer injected on the fly (file on disk untouched)
+            if (pathname === '/chat.html' && req.method === 'GET' && existsSync('./chat.html')) {
+                try {
+                    const chatHtml = readFileSync('./chat.html', 'utf8');
+                    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+                    res.end(injectAuthLayer(chatHtml, getSessionUser(req)));
+                } catch (err) {
+                    res.writeHead(500);
+                    res.end('Error loading chat.html');
+                }
                 return;
             }
 
@@ -2259,6 +2683,440 @@ async function menuScreen() {
     return 'menu';
 }
 
+// ============ TERMINAL ADMIN DASHBOARD (real time: cost, users, configs, instances) ============
+const DB_TABS = ['Overview', 'Users', 'Configs', 'Instances', 'Costs'];
+const DB_STATE = { tab: null, exitHook: false };
+const DB_INST_CACHE = { at: 0, list: [] };
+
+const dbVis = s => stripAnsi(s).length;
+const dbPad = (s, n) => s + ' '.repeat(Math.max(0, n - dbVis(s)));
+const dbMoney = n => '$' + (Number(n) || 0).toFixed(6);
+const dbW = () => Math.min(Math.max(process.stdout.columns || 80, 72), 110);
+const dbRowsAvail = () => process.stdout.rows || 30;
+const dbG = s => '\x1b[90m' + s + '\x1b[0m';
+const dbK = s => '\x1b[33m' + s + '\x1b[0m';
+
+function dbDate(s) {
+    if (!s) return '-';
+    try { return new Date(s).toISOString().slice(0, 16).replace('T', ' '); } catch (err) { return '-'; }
+}
+
+function dbSpark(vals, n) {
+    vals = vals.slice(-n);
+    if (!vals.length) return '-';
+    const max = Math.max(...vals);
+    const chars = '▁▂▃▄▅▆▇█';
+    return vals.map(v => chars[max > 0 ? Math.min(7, Math.floor(v / max * 7.999)) : 0]).join('');
+}
+
+function dbBar(frac, n) {
+    const f = Math.max(0, Math.min(1, frac || 0));
+    const k = Math.round(f * n);
+    return '\x1b[34m' + '█'.repeat(k) + '\x1b[90m' + '░'.repeat(n - k) + '\x1b[0m';
+}
+
+function dbUsers() {
+    try {
+        const db = loadUsersDb();
+        const now = Date.now();
+        const counts = {};
+        let active = 0;
+        for (const k of Object.keys(db.sessions)) {
+            const s = db.sessions[k];
+            if (s && s.expires > now) {
+                active++;
+                counts[s.userId] = (counts[s.userId] || 0) + 1;
+            }
+        }
+        const today = new Date().toISOString().slice(0, 10);
+        const users = db.users.map(u => ({
+            id: u.id,
+            email: u.email,
+            createdAt: u.createdAt,
+            lastLoginAt: u.lastLoginAt,
+            sessions: counts[u.id] || 0
+        })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+        return {
+            ok: true,
+            users,
+            active,
+            newToday: users.filter(u => String(u.createdAt || '').slice(0, 10) === today).length
+        };
+    } catch (err) {
+        return { ok: false, error: err.message, users: [], active: 0, newToday: 0 };
+    }
+}
+
+function dbInstances() {
+    const y = APP.yandbox;
+    if (Date.now() - DB_INST_CACHE.at > 3000) {
+        const names = listInstances();
+        if (APP.name && !names.includes(APP.name)) names.push(APP.name);
+        names.sort();
+        DB_INST_CACHE.list = names.map(name => {
+            const dir = instanceDir(name);
+            let cost = 0, mode = '-';
+            try {
+                const c = JSON.parse(readFileSync(path.join(dir, 'yandbox-config.json'), 'utf8'));
+                cost = c.totalCost || 0;
+                mode = c.generationMode || 'balanced';
+            } catch (err) {}
+            const owner = name === APP.name ? null : lockOwner(dir);
+            return { name, cost, mode, pid: owner ? owner.pid : null, current: false };
+        });
+        DB_INST_CACHE.at = Date.now();
+    }
+    return DB_INST_CACHE.list.map(i =>
+        (i.name === APP.name && y) ? { ...i, cost: y.totalCost, mode: y.generationMode, current: true } : i
+    );
+}
+
+function dbBody(tab, w) {
+    const y = APP.yandbox;
+    const inner = w - 3;
+    const lab = s => dbG(s.padEnd(11));
+    const sep = dbG('─'.repeat(inner));
+    const maxBody = Math.max(6, dbRowsAvail() - 10);
+    const modeColors = { vanilla: '\x1b[32m', balanced: '\x1b[33m', external: '\x1b[31m' };
+    const L = [];
+
+    if (tab === 0) {
+        const u = dbUsers();
+        const insts = dbInstances();
+        const allCost = insts.reduce((a, i) => a + (i.cost || 0), 0);
+        if (!y) {
+            L.push('\x1b[33mNo instance open - press i to open or create one\x1b[0m');
+        } else {
+            const mc = modeColors[y.generationMode] || '\x1b[37m';
+            const costs = y.requests.map(r => r.cost || 0);
+            const avg = costs.length ? costs.reduce((a, b) => a + b, 0) / costs.length : 0;
+            L.push(lab('INSTANCE') + '\x1b[36m' + clip(APP.name || '-', 24) + '\x1b[0m  ' + dbG('http://localhost:') + '\x1b[34m' + y.port + '\x1b[0m');
+            L.push(lab('ENGINE') + '\x1b[33m' + String(y.provider || 'none').toUpperCase() + '\x1b[0m  \x1b[32m' + clip(y.model || 'default', 34) + '\x1b[0m  ' + mc + String(y.generationMode).toUpperCase() + '\x1b[0m');
+            L.push(lab('STATUS') + (y.currentGeneration ? '\x1b[33mGENERATING\x1b[0m' : dbG('idle')) +
+                dbG('   requests ') + y.requestCount + dbG('   history ') + y.chatHistory.length + '/6' + dbG('   browsers ') + y.sseClients.size);
+            L.push(sep);
+            L.push(lab('COST') + '\x1b[31m' + dbMoney(y.sessionCost) + '\x1b[0m' + dbG(' session    ') + '\x1b[31m' + dbMoney(y.totalCost) + '\x1b[0m' + dbG(' instance total'));
+            L.push(lab('') + '\x1b[31m' + dbMoney(allCost) + '\x1b[0m' + dbG(' all instances (' + insts.length + ')'));
+            L.push(lab('TREND') + '\x1b[34m' + dbSpark(costs, 40) + '\x1b[0m' + dbG('  avg ') + dbMoney(avg));
+        }
+        L.push(sep);
+        if (!u.ok) {
+            L.push(lab('USERS') + '\x1b[31m' + clip(u.error, 50) + '\x1b[0m');
+        } else {
+            L.push(lab('USERS') + '\x1b[1m' + u.users.length + '\x1b[0m' + dbG(' total    ') + '\x1b[32m' + u.active + '\x1b[0m' + dbG(' active sessions    ') + u.newToday + dbG(' new today'));
+            const latest = u.users[0];
+            L.push(lab('') + dbG('latest ') + (latest ? clip(latest.email, 36) + ' ' + dbG(dbDate(latest.createdAt)) : '-'));
+        }
+        if (y) {
+            L.push(sep);
+            L.push(dbG('RECENT REQUESTS'));
+            const n = Math.max(2, Math.min(6, maxBody - L.length));
+            const recent = y.requests.slice(-n).reverse();
+            if (!recent.length) L.push(dbG('  none yet...'));
+            recent.forEach(r => {
+                L.push(dbG(String(r.time || '').padEnd(12)) + clip(r.model || 'unknown', 26).padEnd(27) +
+                    dbG(String(r.tokens || 0).padStart(7) + ' tok  ') + '\x1b[31m' + dbMoney(r.cost) + '\x1b[0m');
+            });
+        }
+    } else if (tab === 1) {
+        const u = dbUsers();
+        if (!u.ok) {
+            L.push('\x1b[31mUsers file error: ' + clip(u.error, 50) + '\x1b[0m');
+        } else {
+            const emailW = Math.max(16, inner - 42);
+            L.push(dbG('EMAIL'.padEnd(emailW) + '  ' + 'CREATED'.padEnd(16) + '  ' + 'LAST LOGIN'.padEnd(16) + '  SESS'));
+            L.push(sep);
+            const room = Math.max(1, maxBody - 4);
+            u.users.slice(0, room).forEach(x => {
+                L.push('\x1b[1m' + clip(x.email, emailW).padEnd(emailW) + '\x1b[0m  ' + dbG(dbDate(x.createdAt).padEnd(16)) + '  ' +
+                    dbG(dbDate(x.lastLoginAt).padEnd(16)) + '  ' + (x.sessions ? '\x1b[32m' + x.sessions + '\x1b[0m' : dbG('0')));
+            });
+            if (u.users.length === 0) L.push(dbG('No users yet - press n to create one'));
+            if (u.users.length > room) L.push(dbG('... +' + (u.users.length - room) + ' more'));
+            L.push(sep);
+            L.push(dbG(u.users.length + ' users · ' + u.active + ' active sessions · ' + u.newToday + ' new today'));
+        }
+    } else if (tab === 2) {
+        const saved = loadGlobalSaved();
+        const configs = saved.configs || {};
+        const names = Object.keys(configs);
+        L.push(dbG('   NAME         PROVIDER   MODEL                         DETAIL'));
+        L.push(sep);
+        if (!names.length) L.push(dbG('No configurations yet - press a to add one'));
+        names.forEach(n => {
+            const c = configs[n] || {};
+            let detail = '';
+            if (c.provider === 'local') detail = (c.serverUrl || 'localhost') + ':' + (c.serverPort || 4000);
+            else if (c.token) detail = c.token.substring(0, 4) + '...' + c.token.substring(c.token.length - 4);
+            L.push((n === saved.activeConfig ? '\x1b[32m * \x1b[0m' : '   ') + clip(n, 12).padEnd(13) +
+                String(c.provider || '?').toUpperCase().padEnd(11) + clip(c.model || 'default', 28).padEnd(30) + dbG(clip(detail, 14)));
+        });
+        L.push(sep);
+        if (y) {
+            const mc = modeColors[y.generationMode] || '\x1b[37m';
+            L.push(lab('MODE') + mc + String(y.generationMode).toUpperCase() + '\x1b[0m' + dbG('   (this instance)'));
+            L.push(lab('DOMAINS') + (y.allowedDomains.length ? clip(y.allowedDomains.join(', '), 50) : dbG('none')));
+        }
+        L.push(lab('FILE') + dbG(clip(GLOBAL_CONFIG_PATH, 56)));
+    } else if (tab === 3) {
+        const insts = dbInstances();
+        const maxCost = Math.max(0, ...insts.map(i => i.cost || 0));
+        L.push(dbG('STATUS      NAME                    MODE       COST         '));
+        L.push(sep);
+        if (!insts.length) L.push(dbG('No instances yet - press i to create one'));
+        insts.forEach(i => {
+            const st = i.current ? '\x1b[32m● current\x1b[0m' : (i.pid ? '\x1b[31m✖ PID ' + i.pid + '\x1b[0m' : dbG('○ free'));
+            L.push(dbPad(st, 12) + clip(i.name, 22).padEnd(24) + dbG(String(i.mode).padEnd(11)) +
+                '\x1b[31m' + dbMoney(i.cost).padEnd(13) + '\x1b[0m' + dbBar(maxCost ? (i.cost || 0) / maxCost : 0, 12));
+        });
+        L.push(sep);
+        L.push(dbG('folder ') + clip(INSTANCES_ROOT, 56));
+        L.push(dbG('one process per instance - an instance in use by another process cannot be opened'));
+    } else {
+        if (!y) {
+            L.push('\x1b[33mNo instance open - press i to open or create one\x1b[0m');
+        } else {
+            const reqs = y.requests;
+            const tokens = reqs.reduce((a, r) => a + (r.tokens || 0), 0);
+            const costs = reqs.map(r => r.cost || 0);
+            const avg = costs.length ? costs.reduce((a, b) => a + b, 0) / costs.length : 0;
+            const maxC = Math.max(0, ...costs);
+            L.push(lab('SESSION') + '\x1b[31m' + dbMoney(y.sessionCost) + '\x1b[0m' + dbG('      TOTAL ') + '\x1b[31m' + dbMoney(y.totalCost) + '\x1b[0m');
+            L.push(lab('AVERAGE') + dbMoney(avg) + dbG(' per request    ') + tokens + dbG(' tokens in last ' + reqs.length + ' requests'));
+            L.push(lab('TREND') + '\x1b[34m' + dbSpark(costs, 40) + '\x1b[0m');
+            L.push(sep);
+            L.push(dbG('TIME         MODEL                 TOKENS  COST        '));
+            const room = Math.max(2, maxBody - L.length);
+            const last = reqs.slice(-room).reverse();
+            if (!last.length) L.push(dbG('  no requests yet...'));
+            last.forEach(r => {
+                L.push(dbG(String(r.time || '').padEnd(13)) + clip(r.model || 'unknown', 20).padEnd(22) +
+                    dbG(String(r.tokens || 0).padStart(6)) + '  \x1b[31m' + dbMoney(r.cost).padEnd(11) + '\x1b[0m' + dbBar(maxC ? (r.cost || 0) / maxC : 0, 14));
+            });
+        }
+    }
+    return L.slice(0, maxBody);
+}
+
+function dbFooter(tab) {
+    const nav = dbK('Tab') + dbG('/') + dbK('←→') + dbG('/') + dbK('1-5') + dbG(' switch  ') + dbK('i') + dbG(' instance  ') + dbK('q') + dbG(' quit');
+    let own = '';
+    if (tab === 0) own = dbK('g') + dbG(' mode  ') + dbK('c') + dbG(' clear chat history');
+    else if (tab === 1) own = dbK('n') + dbG(' new  ') + dbK('p') + dbG(' password  ') + dbK('o') + dbG(' sign out  ') + dbK('d') + dbG(' delete');
+    else if (tab === 2) own = dbK('s') + dbG(' select  ') + dbK('m') + dbG(' model  ') + dbK('a') + dbG(' add  ') + dbK('d') + dbG(' delete  ') + dbK('g') + dbG(' mode');
+    else if (tab === 3) own = dbK('Enter') + dbG('/') + dbK('i') + dbG(' open or create instance');
+    return own ? [own, nav] : [nav];
+}
+
+function dbDraw() {
+    const w = dbW();
+    const tab = DB_STATE.tab || 0;
+    const cy = s => '\x1b[36m' + s + '\x1b[0m';
+    const row = t => {
+        if (dbVis(t) > w - 3) t = clip(stripAnsi(t), w - 3);
+        return cy('║') + dbPad(' ' + t, w - 2) + cy('║');
+    };
+    const line = (a, b, c) => cy(a + b.repeat(w - 2) + c);
+    let body;
+    try { body = dbBody(tab, w); } catch (err) { body = ['\x1b[31mRender error: ' + err.message + '\x1b[0m']; }
+
+    const left = '\x1b[1m\x1b[34mY.\x1b[0m \x1b[1mYandBox Admin\x1b[0m';
+    const right = '\x1b[32m● LIVE\x1b[0m ' + dbG(new Date().toLocaleTimeString());
+    const tabsLine = DB_TABS.map((t, i) => i === tab
+        ? '\x1b[7m\x1b[1m ' + (i + 1) + ' ' + t + ' \x1b[0m'
+        : dbG(' ' + (i + 1) + ' ' + t + ' ')).join(' ');
+
+    const out = [];
+    out.push(line('╔', '═', '╗'));
+    out.push(row(left + ' '.repeat(Math.max(1, w - 3 - dbVis(left) - dbVis(right))) + right));
+    out.push(line('╠', '═', '╣'));
+    out.push(row(tabsLine));
+    out.push(line('╠', '═', '╣'));
+    body.forEach(l => out.push(row(l)));
+    out.push(line('╠', '═', '╣'));
+    dbFooter(tab).forEach(l => out.push(row(l)));
+    out.push(line('╚', '═', '╝'));
+    if (APP.notice) out.push(' ' + APP.notice);
+    process.stdout.write('\x1b[H' + out.map(l => l + '\x1b[K').join('\n') + '\n\x1b[J');
+}
+
+// Password prompt without echo
+function questionHidden(q) {
+    return new Promise(resolve => {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+        rl.on('SIGINT', () => { rl.close(); process.exit(0); });
+        let muted = false;
+        rl._writeToOutput = (s) => { if (!muted) process.stdout.write(s); };
+        process.stdout.write(q);
+        muted = true;
+        rl.question('', ans => {
+            muted = false;
+            rl.close();
+            process.stdout.write('\n');
+            resolve(ans);
+        });
+    });
+}
+
+function dbDropSessions(db, userId) {
+    for (const k of Object.keys(db.sessions)) {
+        if (db.sessions[k] && db.sessions[k].userId === userId) delete db.sessions[k];
+    }
+}
+
+async function dbPickUser(title) {
+    const s = dbUsers();
+    if (!s.ok) {
+        setNotice('Users file error: ' + s.error, false);
+        return null;
+    }
+    if (!s.users.length) {
+        setNotice('No users yet - press n to create one', false);
+        return null;
+    }
+    const pick = await selectItem({
+        title,
+        info: ['  ' + s.users.length + ' users · ' + s.active + ' active sessions'],
+        items: s.users.map(u => ({ label: clip(u.email, 34) + '  ' + u.sessions + ' sess', value: u })),
+        hint: '↑/↓ move · Enter choose · Esc back'
+    });
+    return pick ? pick.value : null;
+}
+
+async function actUserCreate() {
+    console.clear();
+    const email = normalizeEmail(await question('\x1b[36mNew user email:\x1b[0m \x1b[90m> \x1b[0m'));
+    if (!email) return setNotice('Invalid email', false);
+    const pw = await questionHidden('\x1b[36mPassword (min 8, hidden):\x1b[0m \x1b[90m> \x1b[0m');
+    const pe = checkPassword(pw);
+    if (pe) return setNotice(pe, false);
+    const pw2 = await questionHidden('\x1b[36mRepeat password:\x1b[0m \x1b[90m> \x1b[0m');
+    if (pw !== pw2) return setNotice('Passwords do not match', false);
+    const db = loadUsersDb();
+    if (db.users.some(u => u.email === email)) return setNotice('This email is already registered', false);
+    const { salt, hash } = hashPassword(pw);
+    db.users.push({ id: crypto.randomUUID(), email, salt, hash, createdAt: new Date().toISOString(), lastLoginAt: null });
+    saveUsersDb(db);
+    setNotice('User ' + email + ' created');
+}
+
+async function actUserPassword() {
+    const u = await dbPickUser('Set user password');
+    if (!u) return;
+    console.clear();
+    console.log('\x1b[36mUser:\x1b[0m ' + u.email);
+    const pw = await questionHidden('\x1b[36mNew password (min 8, hidden):\x1b[0m \x1b[90m> \x1b[0m');
+    const pe = checkPassword(pw);
+    if (pe) return setNotice(pe, false);
+    const pw2 = await questionHidden('\x1b[36mRepeat password:\x1b[0m \x1b[90m> \x1b[0m');
+    if (pw !== pw2) return setNotice('Passwords do not match', false);
+    const db = loadUsersDb();
+    const user = db.users.find(x => x.id === u.id);
+    if (!user) return setNotice('User not found', false);
+    const { salt, hash } = hashPassword(pw);
+    user.salt = salt;
+    user.hash = hash;
+    dbDropSessions(db, user.id);
+    saveUsersDb(db);
+    setNotice('Password of ' + user.email + ' updated (signed out everywhere)');
+}
+
+async function actUserSignout() {
+    const u = await dbPickUser('Sign user out everywhere');
+    if (!u) return;
+    const db = loadUsersDb();
+    dbDropSessions(db, u.id);
+    saveUsersDb(db);
+    setNotice(u.email + ' signed out everywhere');
+}
+
+async function actUserDelete() {
+    const u = await dbPickUser('Delete user');
+    if (!u) return;
+    console.log('\n \x1b[33mDelete ' + u.email + ' permanently? [y/N]\x1b[0m');
+    const k = await readKey();
+    if (k.name !== 'y') return setNotice('Cancelled', false);
+    const db = loadUsersDb();
+    dbDropSessions(db, u.id);
+    db.users = db.users.filter(x => x.id !== u.id);
+    saveUsersDb(db);
+    setNotice('User ' + u.email + ' deleted');
+}
+
+function actCycleMode() {
+    const y = APP.yandbox;
+    if (!y) return setNotice('Open an instance first - press i', false);
+    if (generationBusy()) return;
+    const modes = ['vanilla', 'balanced', 'external'];
+    y.generationMode = modes[(modes.indexOf(y.generationMode) + 1) % modes.length];
+    y.saveConfig();
+    setNotice('Generation mode: ' + y.generationMode);
+}
+
+function actClearChat() {
+    const y = APP.yandbox;
+    if (!y) return setNotice('Open an instance first - press i', false);
+    y.clearChatHistory();
+    setNotice('Chat history cleared');
+}
+
+async function dashboardScreen() {
+    if (DB_STATE.tab === null) DB_STATE.tab = APP.yandbox ? 0 : 3;
+    if (APP.yandbox) APP.yandbox.stopHUD();
+    if (!DB_STATE.exitHook) {
+        DB_STATE.exitHook = true;
+        process.on('exit', () => { try { process.stdout.write('\x1b[?25h'); } catch (err) {} });
+    }
+    console.clear();
+
+    if (!process.stdin.isTTY) {
+        // headless (no keyboard): keep serving, the dashboard keeps refreshing
+        dbDraw();
+        setInterval(dbDraw, 1000);
+        await new Promise(() => {});
+    }
+
+    const run = async (fn) => {
+        process.stdout.write('\x1b[?25h');
+        try { await fn(); } catch (err) { setNotice(err.message, false); }
+        DB_INST_CACHE.at = 0;
+        if (APP.yandbox) APP.yandbox.stopHUD();
+        console.clear();
+    };
+
+    while (true) {
+        process.stdout.write('\x1b[?25l');
+        dbDraw();
+        const timer = setInterval(dbDraw, 1000);
+        let k;
+        try { k = await readKey(); } finally { clearInterval(timer); }
+        APP.notice = '';
+
+        const n = DB_TABS.length;
+        const tab = DB_STATE.tab;
+        if (k.name === 'tab' || k.name === 'right') DB_STATE.tab = (tab + 1) % n;
+        else if (k.name === 'left') DB_STATE.tab = (tab + n - 1) % n;
+        else if (/^[1-5]$/.test(k.ch || '')) DB_STATE.tab = Number(k.ch) - 1;
+        else if (k.name === 'q') await run(actQuit);
+        else if (k.name === 'i' || (tab === 3 && (k.name === 'return' || k.name === 'enter'))) await run(actSwitchInstance);
+        else if (tab === 0) {
+            if (k.name === 'g') await run(actCycleMode);
+            else if (k.name === 'c') await run(actClearChat);
+        } else if (tab === 1) {
+            if (k.name === 'n') await run(actUserCreate);
+            else if (k.name === 'p') await run(actUserPassword);
+            else if (k.name === 'o') await run(actUserSignout);
+            else if (k.name === 'd') await run(actUserDelete);
+        } else if (tab === 2) {
+            if (k.name === 's') await run(actSelectConfig);
+            else if (k.name === 'm') await run(actChangeModel);
+            else if (k.name === 'a') await run(actAddConfig);
+            else if (k.name === 'd') await run(actDeleteConfig);
+            else if (k.name === 'g') await run(actCycleMode);
+        }
+    }
+}
+
 async function runApp(config) {
     APP.config = config;
     ['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(sig => process.on(sig, () => process.exit(0)));
@@ -2276,7 +3134,7 @@ async function runApp(config) {
     let screen = (APP.yandbox && !APP.startInMenu) ? 'status' : 'menu';
     while (true) {
         try {
-            screen = screen === 'status' ? await statusScreen() : await menuScreen();
+            await dashboardScreen();
         } catch (err) {
             setNotice(err.message, false);
             screen = APP.yandbox ? 'status' : 'menu';

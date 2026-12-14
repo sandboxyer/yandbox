@@ -1,4 +1,5 @@
 node_modules
+struct_parts
 struct.txt
 .env
 /chat.html
