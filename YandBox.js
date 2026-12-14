@@ -501,9 +501,19 @@ function normalizeMainDb(db) {
     if (!isPlainObject(db)) throw new Error('Invalid main database');
     if (!isPlainObject(db.meta)) db.meta = { createdAt: new Date().toISOString() };
     if (!Array.isArray(db.users)) db.users = [];
+    if (!Array.isArray(db.companies)) db.companies = [];
     for (const key of ['sessions', 'config', 'data']) {
         if (!isPlainObject(db[key])) db[key] = {};
     }
+    // One company per user. A company owns projects, a project owns drafts (instances).
+    for (const company of db.companies) {
+        if (!Array.isArray(company.projects)) company.projects = [];
+        company.projects = company.projects.map(p => (typeof p === 'string'
+            ? { id: 'legacy:' + p, name: p, createdAt: company.createdAt || null, updatedAt: company.createdAt || null }
+            : p));
+    }
+    // draft (instance folder name) -> project id
+    if (!isPlainObject(db.data.draftProject)) db.data.draftProject = {};
     return db;
 }
 
@@ -794,6 +804,35 @@ function getSessionUser(req) {
     }
 }
 
+// ---------- Companies (one per user; ownerId = the user that created it) ----------
+function findCompanyByOwner(ownerId) {
+    try {
+        const db = loadUsersDb();
+        return db.companies.find(c => c.ownerId === ownerId) || null;
+    } catch (err) {
+        return null;
+    }
+}
+
+function companyPublic(company) {
+    if (!company) return null;
+    return {
+        id: company.id,
+        name: company.name,
+        description: company.description || null,
+        website: company.website || null
+    };
+}
+
+function projectList(company) {
+    if (!company || !Array.isArray(company.projects)) return [];
+    return company.projects.map(p => ({ id: p.id, name: p.name }));
+}
+
+function defaultProject(now) {
+    return { id: crypto.randomUUID(), name: 'Project 1', createdAt: now, updatedAt: now };
+}
+
 function rateBlocked(key) {
     const r = AUTH_FAILS.get(key);
     if (!r) return false;
@@ -838,7 +877,8 @@ function handleAuthApi(req, res, pathname) {
 
     if (pathname === '/api/auth/me' && req.method === 'GET') {
         const u = getSessionUser(req);
-        sendJson(res, 200, { authenticated: !!u, user: u ? { email: u.email } : null });
+        const company = u ? companyPublic(findCompanyByOwner(u.id)) : null;
+        sendJson(res, 200, { authenticated: !!u, user: u ? { email: u.email, company } : null });
         return true;
     }
 
@@ -866,6 +906,8 @@ function handleAuthApi(req, res, pathname) {
             const pe = checkPassword(pw);
             if (pe) { rateFail(key); return sendJson(res, 400, { error: pe }); }
             if (pw !== pw2) { rateFail(key); return sendJson(res, 400, { error: 'Passwords do not match' }); }
+            const companyName = String(b.companyName || '').trim();
+            if (companyName.length > 120) { rateFail(key); return sendJson(res, 400, { error: 'Company name is too long' }); }
             try {
                 const taken = () => {
                     rateFail(key);
@@ -878,6 +920,16 @@ function handleAuthApi(req, res, pathname) {
                     const now = new Date().toISOString();
                     const user = { id: crypto.randomUUID(), email, salt, hash, createdAt: now, lastLoginAt: now };
                     db.users.push(user);
+                    db.companies.push({
+                        id: crypto.randomUUID(),
+                        ownerId: user.id,
+                        name: companyName || 'My Company',
+                        description: null,
+                        website: null,
+                        projects: [defaultProject(now)],
+                        createdAt: now,
+                        updatedAt: now
+                    });
                     return createSession(db, user.id);
                 });
                 if (!token) return taken();
@@ -954,6 +1006,8 @@ const AUTH_WIDGET_CSS = `
 #yb-auth input:focus{border-color:#1769ff;background:#fff;box-shadow:0 0 0 4px rgba(23,105,255,.12)}
 #yb-auth #yb-pw2w{display:none}
 #yb-auth #yb-pw2w.open{display:block}
+#yb-auth #yb-company-wrap{display:none}
+#yb-auth #yb-company-wrap.open{display:block}
 #yb-auth .yb-err{min-height:18px;font-size:12.5px;color:#d93a3a;margin:10px 2px 6px}
 #yb-auth .yb-go{position:relative;display:flex;align-items:center;justify-content:center;width:100%;height:46px;border:0;border-radius:14px;background:linear-gradient(135deg,#2f80ff,#1257e6);color:#fff;font-size:14px;font-weight:700;letter-spacing:.2px;cursor:pointer;box-shadow:0 8px 20px rgba(23,105,255,.35);transition:transform .12s,filter .12s}
 #yb-auth .yb-go:hover{transform:translateY(-1px);filter:brightness(1.06)}
@@ -976,6 +1030,14 @@ const AUTH_WIDGET_CSS = `
 .yb-pop .yb-empty{color:#8a97ac;font-size:12px;padding:6px 2px 8px;text-align:center}
 .yb-pop #yb-logout{width:100%;text-align:left;background:transparent;border:0;border-radius:10px;padding:9px;font-size:13px;font-weight:600;color:#d93a3a;cursor:pointer}
 .yb-pop #yb-logout:hover{background:#fdecec}
+.yb-pop.wide{width:240px}
+.yb-pop-form{display:flex;flex-direction:column;gap:5px;padding:0 0 8px;border-bottom:1px solid #eef3fc;margin-bottom:8px}
+.yb-pop-form label{font-size:10px;font-weight:700;color:#6b7b96;text-transform:uppercase;letter-spacing:.5px;padding:0 2px}
+.yb-pop-form input{width:100%;height:30px;padding:0 10px;border:1px solid #dbe5f5;border-radius:9px;background:#f8faff;font-size:12.5px;color:#0f1b33;outline:none;user-select:text;-webkit-user-select:text}
+.yb-pop-form input:focus{border-color:#1769ff;background:#fff;box-shadow:0 0 0 3px rgba(23,105,255,.12)}
+.yb-pop-form button{height:30px;border:0;border-radius:9px;background:linear-gradient(135deg,#2f80ff,#1257e6);color:#fff;font-size:12px;font-weight:700;cursor:pointer}
+.yb-pop-form button:disabled{opacity:.55;cursor:default}
+.yb-pop-err{min-height:14px;font-size:11.5px;color:#d93a3a;padding:0 2px}
 @media (prefers-reduced-motion:reduce){#yb-auth .yb-bg i,#yb-auth .yb-grid{animation:none}}
 `;
 
@@ -1048,10 +1110,58 @@ const AUTH_WIDGET_JS = `
       msgPop.appendChild(mkEmpty('No messages'));
 
       var profPop = mkPop('Profile');
-      var mail = document.createElement('div');
-      mail.className = 'yb-pop-mail';
-      mail.textContent = U.email;
-      profPop.appendChild(mail);
+      profPop.classList.add('wide');
+      var profForm = document.createElement('div');
+      profForm.className = 'yb-pop-form';
+      var emLbl = document.createElement('label');
+      emLbl.textContent = 'Email';
+      var emInp = document.createElement('input');
+      emInp.type = 'email';
+      emInp.value = U.email;
+      emInp.setAttribute('spellcheck', 'false');
+      var coLbl = document.createElement('label');
+      coLbl.textContent = 'Company name';
+      var coInp = document.createElement('input');
+      coInp.type = 'text';
+      coInp.value = (U.company && U.company.name) || '';
+      coInp.setAttribute('spellcheck', 'false');
+      var svBtn = document.createElement('button');
+      svBtn.type = 'button';
+      svBtn.textContent = 'Save changes';
+      var profErr = document.createElement('div');
+      profErr.className = 'yb-pop-err';
+      profForm.appendChild(emLbl);
+      profForm.appendChild(emInp);
+      profForm.appendChild(coLbl);
+      profForm.appendChild(coInp);
+      profForm.appendChild(svBtn);
+      profForm.appendChild(profErr);
+      profPop.appendChild(profForm);
+      svBtn.addEventListener('click', function(e){
+        e.stopPropagation();
+        profErr.style.color = '#d93a3a';
+        profErr.textContent = '';
+        svBtn.disabled = true;
+        post('/api/profile/update', { email: emInp.value.trim(), companyName: coInp.value.trim() }).then(function(d){
+          svBtn.disabled = false;
+          if (d.__ok && d.success) {
+            if (d.user && d.user.email) emInp.value = d.user.email;
+            if (d.company && d.company.name) {
+              coInp.value = d.company.name;
+              var ttl = document.getElementById('chat-title');
+              if (ttl) ttl.textContent = d.company.name;
+            }
+            profErr.style.color = '#0a7d3a';
+            profErr.textContent = 'Saved';
+            setTimeout(function(){ profErr.style.color = '#d93a3a'; profErr.textContent = ''; }, 1800);
+          } else {
+            profErr.textContent = (d && d.error) || 'Could not save';
+          }
+        }, function(){
+          svBtn.disabled = false;
+          profErr.textContent = 'Server unreachable';
+        });
+      });
       var lb = document.createElement('button');
       lb.id = 'yb-logout';
       lb.type = 'button';
@@ -1109,6 +1219,8 @@ const AUTH_WIDGET_JS = `
         '<input id="yb-pw" type="password" autocomplete="current-password" placeholder="Your password">' +
         '<div id="yb-pw2w"><label for="yb-pw2">Confirm password</label>' +
         '<input id="yb-pw2" type="password" autocomplete="new-password" placeholder="Repeat your password"></div>' +
+        '<div id="yb-company-wrap"><label for="yb-company">Company name</label>' +
+        '<input id="yb-company" type="text" autocomplete="organization" placeholder="Your company"></div>' +
         '<div class="yb-err" id="yb-err"></div>' +
         '<button type="button" class="yb-go" id="yb-go"><span id="yb-golabel">Login</span></button>' +
       '</div>' +
@@ -1122,6 +1234,7 @@ const AUTH_WIDGET_JS = `
   var pw = document.getElementById('yb-pw');
   var pw2 = document.getElementById('yb-pw2');
   var pw2w = document.getElementById('yb-pw2w');
+  var companyWrap = document.getElementById('yb-company-wrap');
   var err = document.getElementById('yb-err');
   var go = document.getElementById('yb-go');
   var golabel = document.getElementById('yb-golabel');
@@ -1132,6 +1245,7 @@ const AUTH_WIDGET_JS = `
     for (var i = 0; i < btns.length; i++) btns[i].className = (btns[i].getAttribute('data-m') === m) ? 'on' : '';
     tabs.className = 'yb-tabs' + (m === 'register' ? ' reg' : '');
     pw2w.className = (m === 'register') ? 'open' : '';
+    if (companyWrap) companyWrap.className = (m === 'register') ? 'open' : '';
     pw.setAttribute('autocomplete', m === 'register' ? 'new-password' : 'current-password');
     golabel.textContent = (m === 'register') ? 'Create account' : 'Login';
     err.textContent = '';
@@ -1154,6 +1268,8 @@ const AUTH_WIDGET_JS = `
       if (pw.value.length < 8) return fail('Password must have at least 8 characters');
       if (pw.value !== pw2.value) return fail('Passwords do not match');
       body.password2 = pw2.value;
+      var cInp = document.getElementById('yb-company');
+      if (cInp) body.companyName = cInp.value.trim();
     }
     busy = true;
     err.textContent = '';
@@ -1195,8 +1311,12 @@ const AUTH_WIDGET_JS = `
 
 function injectAuthLayer(html, user) {
     const domain = loadGlobalSaved().domain || null;
+    let userPayload = null;
+    if (user) {
+        userPayload = { email: user.email, company: companyPublic(findCompanyByOwner(user.id)) };
+    }
     const state = '<script>window.__YB_USER=' +
-        JSON.stringify(user ? { email: user.email } : null).replace(/</g, '\\u003c') +
+        JSON.stringify(userPayload).replace(/</g, '\\u003c') +
         ';window.__YB_DOMAIN=' + JSON.stringify(domain).replace(/</g, '\\u003c') + ';</script>';
     const block = '<style id="yb-auth-style">' + AUTH_WIDGET_CSS + '</style>' + state + '<script>' + AUTH_WIDGET_JS + '</script>';
     const i = html.lastIndexOf('</body>');
@@ -1942,12 +2062,138 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 return;
             }
 
-            // Draft (page) management used by the chat widget
+            // Profile edit (email + company name)
+            if (pathname === '/api/profile/update' && req.method === 'POST') {
+                readJsonBody(req, async (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    const u = getSessionUser(req);
+                    if (!u) return sendJson(res, 401, { error: 'Not logged in' });
+                    b = b || {};
+                    const newEmail = normalizeEmail(b.email);
+                    if (!newEmail) return sendJson(res, 400, { error: 'Enter a valid email' });
+                    const companyName = String(b.companyName || '').trim();
+                    if (companyName.length > 120) return sendJson(res, 400, { error: 'Company name is too long' });
+                    try {
+                        const result = await mainDb.tx(db => {
+                            const user = db.users.find(x => x.id === u.id);
+                            if (!user) return { missing: true };
+                            if (newEmail !== user.email && db.users.some(x => x.id !== u.id && x.email === newEmail)) {
+                                return { conflict: true };
+                            }
+                            user.email = newEmail;
+                            let company = db.companies.find(c => c.ownerId === u.id);
+                            if (!company) {
+                                if (!companyName) return { missing: true };
+                                const now = new Date().toISOString();
+                                company = {
+                                    id: crypto.randomUUID(),
+                                    ownerId: u.id,
+                                    name: companyName,
+                                    description: null,
+                                    website: null,
+                                    projects: [defaultProject(now)],
+                                    createdAt: now,
+                                    updatedAt: now
+                                };
+                                db.companies.push(company);
+                            } else if (companyName) {
+                                company.name = companyName;
+                                company.updatedAt = new Date().toISOString();
+                            }
+                            if (!Array.isArray(company.projects)) company.projects = [];
+                            return { ok: true, email: user.email, company: companyPublic(company), projects: projectList(company) };
+                        });
+                        if (result.missing) return sendJson(res, 404, { error: 'User not found' });
+                        if (result.conflict) return sendJson(res, 409, { error: 'This email is already registered' });
+                        sendJson(res, 200, {
+                            success: true,
+                            user: { email: result.email },
+                            company: result.company,
+                            projects: result.projects
+                        });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            // Create a project inside the logged user's company
+            if (pathname === '/api/projects/create' && req.method === 'POST') {
+                readJsonBody(req, async (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    const u = getSessionUser(req);
+                    if (!u) return sendJson(res, 401, { error: 'Not logged in' });
+                    const name = String((b && b.name) || '').trim();
+                    if (!name) return sendJson(res, 400, { error: 'Project name required' });
+                    if (name.length > 80) return sendJson(res, 400, { error: 'Project name is too long' });
+                    try {
+                        const out = await mainDb.tx(db => {
+                            const now = new Date().toISOString();
+                            let company = db.companies.find(c => c.ownerId === u.id);
+                            if (!company) {
+                                company = {
+                                    id: crypto.randomUUID(),
+                                    ownerId: u.id,
+                                    name: 'My Company',
+                                    description: null,
+                                    website: null,
+                                    projects: [],
+                                    createdAt: now,
+                                    updatedAt: now
+                                };
+                                db.companies.push(company);
+                            }
+                            if (!Array.isArray(company.projects)) company.projects = [];
+                            if (company.projects.some(p => String(p.name).toLowerCase() === name.toLowerCase())) {
+                                return { conflict: true };
+                            }
+                            const project = { id: crypto.randomUUID(), name, createdAt: now, updatedAt: now };
+                            company.projects.push(project);
+                            company.updatedAt = now;
+                            return { ok: true, project: { id: project.id, name: project.name } };
+                        });
+                        if (out.conflict) return sendJson(res, 409, { error: 'A project with that name already exists' });
+                        sendJson(res, 200, { success: true, project: out.project });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            // Draft (page) management used by the chat widget.
+            // Drafts (instances) are grouped by project: one project of the company of the logged user.
             if (pathname === '/api/drafts' && req.method === 'GET') {
-                const drafts = listInstances().map(n => ({ name: n, active: n === APP.name }));
+                const u = getSessionUser(req);
+                let company = null;
+                let projects = [];
+                let draftProject = {};
+                let firstProjectId = null;
+                try {
+                    const db = loadUsersDb();
+                    company = u ? (db.companies.find(c => c.ownerId === u.id) || null) : null;
+                    if (company) {
+                        projects = projectList(company);
+                        firstProjectId = projects.length ? projects[0].id : null;
+                        draftProject = (db.data && db.data.draftProject) || {};
+                    }
+                } catch (err) {}
+
+                const requested = url.searchParams.get('project');
+                let projectId = null;
+                if (requested && projects.some(p => p.id === requested)) projectId = requested;
+                else if (company) projectId = draftProject[APP.name] || firstProjectId;
+
+                let drafts = listInstances().map(n => ({
+                    name: n,
+                    active: n === APP.name,
+                    projectId: draftProject[n] || firstProjectId
+                }));
+                // older drafts without an explicit project belong to the first project
+                if (company && projectId) drafts = drafts.filter(d => d.projectId === projectId);
                 // per-user saved draft order (users json); unknown drafts go last
                 try {
-                    const u = getSessionUser(req);
                     const rec = u ? userIndex().byId.get(u.id) : null;
                     if (rec && Array.isArray(rec.draftOrder) && rec.draftOrder.length) {
                         const rank = {};
@@ -1956,7 +2202,14 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                         drafts.sort((a, b) => pos(a.name) - pos(b.name));
                     }
                 } catch (err) {}
-                sendJson(res, 200, { drafts, active: APP.name, domain: loadGlobalSaved().domain || null });
+                sendJson(res, 200, {
+                    drafts,
+                    active: APP.name,
+                    projectId,
+                    projects,
+                    company: companyPublic(company),
+                    domain: loadGlobalSaved().domain || null
+                });
                 return;
             }
 
@@ -1969,7 +2222,45 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                         if (!name) return sendJson(res, 400, { error: 'Draft name required' });
                         const r = await openInstance(name);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
-                        sendJson(res, 200, { success: true, name, active: APP.name });
+                        // link the new draft (instance) to a project of the creator's company
+                        let projectId = null;
+                        try {
+                            const u = getSessionUser(req);
+                            if (u) {
+                                projectId = await mainDb.tx(db => {
+                                    const now = new Date().toISOString();
+                                    let company = db.companies.find(c => c.ownerId === u.id);
+                                    if (!company) {
+                                        company = {
+                                            id: crypto.randomUUID(),
+                                            ownerId: u.id,
+                                            name: 'My Company',
+                                            description: null,
+                                            website: null,
+                                            projects: [],
+                                            createdAt: now,
+                                            updatedAt: now
+                                        };
+                                        db.companies.push(company);
+                                    }
+                                    if (!Array.isArray(company.projects)) company.projects = [];
+                                    const wanted = String((b && b.projectId) || '');
+                                    let project = company.projects.find(p => p.id === wanted);
+                                    if (!project) {
+                                        if (company.projects.length) project = company.projects[0];
+                                        else {
+                                            project = defaultProject(now);
+                                            company.projects.push(project);
+                                        }
+                                    }
+                                    if (!isPlainObject(db.data.draftProject)) db.data.draftProject = {};
+                                    db.data.draftProject[name] = project.id;
+                                    company.updatedAt = now;
+                                    return project.id;
+                                });
+                            }
+                        } catch (linkErr) {}
+                        sendJson(res, 200, { success: true, name, active: APP.name, projectId });
                     } catch (e) {
                         sendJson(res, 500, { error: e.message });
                     }
@@ -3212,6 +3503,12 @@ function renameDraft(from, to) {
                         }
                     }
                 });
+                // the draft keeps the project it is linked to
+                if (isPlainObject(db.data.draftProject) && Object.prototype.hasOwnProperty.call(db.data.draftProject, from)) {
+                    db.data.draftProject[to] = db.data.draftProject[from];
+                    delete db.data.draftProject[from];
+                    changed = true;
+                }
                 return changed ? true : DB_SKIP;
             });
         } catch (err) {}
@@ -3233,6 +3530,14 @@ function deleteDraft(name) {
     try {
         releaseLock(dir);
         rmSync(dir, { recursive: true, force: true });
+        // unlink the draft from its project
+        try {
+            mainDb.txSync(db => {
+                if (!isPlainObject(db.data.draftProject) || !Object.prototype.hasOwnProperty.call(db.data.draftProject, name)) return DB_SKIP;
+                delete db.data.draftProject[name];
+                return true;
+            });
+        } catch (err) {}
         return { ok: true };
     } catch (err) {
         return { ok: false, error: err.message };
@@ -3594,6 +3899,7 @@ function dbInstances() {
 const DBM = { path: [], cursor: [0, 0, 0], model: false, scroll: 0 };
 const MAIN_MODELS = {
     users: ['id:string!*', 'email:string!*', 'salt:secret!', 'hash:secret!', 'createdAt:date', 'lastLoginAt:date', 'draftOrder:json'],
+    companies: ['id:string!*', 'ownerId -> users.id', 'name:string!', 'description:string', 'website:string', 'projects:json', 'createdAt:date', 'updatedAt:date'],
     sessions: ['key:sha256(token)!*', 'userId -> users.id', 'created:date', 'expires:number'],
     config: ['configs:json', 'activeConfig:string', 'activeDraft:string', 'domain:string'],
     data: ['key:string!*', 'value:json']
@@ -3623,6 +3929,7 @@ function dbmCollections(entry) {
     }
     return [
         { name: 'users', rows: db.users.map(u => [u.id, u]) },
+        { name: 'companies', rows: db.companies.map(c => [c.id, c]) },
         { name: 'sessions', rows: Object.entries(db.sessions) },
         { name: 'config', rows: Object.entries(db.config) },
         { name: 'data', rows: Object.entries(db.data) }

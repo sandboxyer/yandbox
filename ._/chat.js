@@ -111,6 +111,52 @@ const html = `<!DOCTYPE html>
         letter-spacing: .2px;
     }
 
+    /* ---------- Header: company name on top, project selector below ---------- */
+    #yb-project-row {
+        display: flex;
+        align-items: center;
+        min-width: 0;
+        max-width: 168px;
+        margin-top: 3px;
+    }
+    #yb-project-select, #yb-new-project-name {
+        appearance: none;
+        -webkit-appearance: none;
+        -moz-appearance: none;
+        width: 100%;
+        min-width: 0;
+        height: 21px;
+        background-color: rgba(255,255,255,.18);
+        background-repeat: no-repeat;
+        background-position: right 5px center;
+        background-size: 8px 8px;
+        color: #ffffff;
+        border: 1px solid rgba(255,255,255,.34);
+        border-radius: 6px;
+        font-family: inherit;
+        font-size: 10.5px;
+        font-weight: 500;
+        letter-spacing: .2px;
+        padding: 0 18px 0 7px;
+        outline: none;
+        cursor: pointer;
+        text-overflow: ellipsis;
+        transition: background-color .15s;
+    }
+    #yb-project-select {
+        background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>");
+    }
+    #yb-project-select:hover { background-color: rgba(255,255,255,.28); }
+    #yb-project-select:focus { border-color: #ffffff; }
+    #yb-project-select option { color: #1e293b; background: #ffffff; }
+    #yb-new-project-name {
+        background-image: none;
+        cursor: text;
+        user-select: text;
+        -webkit-user-select: text;
+    }
+    #yb-new-project-name::placeholder { color: rgba(255,255,255,.72); }
+
     #close-icon {
         position: relative;
         width: 26px;
@@ -603,8 +649,12 @@ const html = `<!DOCTYPE html>
     <div id="chat-box">
         <div id="chat-box-header">
             <div id="chat-title-wrap">
-                <span id="chat-title">Chat</span>
-                <span id="chat-subtitle">YandBox Assistant</span>
+                <span id="chat-title">YandBox</span>
+                <div id="yb-project-row">
+                    <select id="yb-project-select" title="Select project">
+                        <option value="">Loading…</option>
+                    </select>
+                </div>
             </div>
             <div id="close-icon" title="Close"></div>
         </div>
@@ -621,7 +671,7 @@ const html = `<!DOCTYPE html>
                     <button class="yb-back" id="yb-cfg-back" type="button" title="Back">‹</button>
                     <span>Settings</span>
                 </div>
-                <button class="yb-wide" id="yb-open-all" type="button"><span>All drafts</span><span id="yb-count"></span></button>
+                <button class="yb-wide" id="yb-open-all" type="button"><span>Drafts in this project</span><span id="yb-count"></span></button>
             </div>
             <div class="yb-view" id="yb-all-view">
                 <div class="yb-p-head">
@@ -667,6 +717,8 @@ const html = `<!DOCTYPE html>
     const draftsMsg = document.getElementById('yb-drafts-msg');
     let currentDraft = '';
     let ybDrafts = [];
+    let ybProjects = [];
+    let ybProjectId = '';
     let ybCreating = false;
     let ybMsgTimer = null;
     let ybQMenu = null;
@@ -986,16 +1038,130 @@ const html = `<!DOCTYPE html>
         }
     }
 
+    // ---------- Projects: the header selector groups the drafts ----------
+    function ybSetCompany(name) {
+        var t = document.getElementById('chat-title');
+        if (t && name) t.textContent = name;
+    }
+
+    function ybRenderProjectSelect() {
+        var sel = document.getElementById('yb-project-select');
+        if (!sel) return;
+        // the selected project must exist: otherwise fall back to the first one
+        if (!ybProjects.some(function(p){ return p.id === ybProjectId; })) {
+            ybProjectId = ybProjects.length ? ybProjects[0].id : '';
+        }
+        while (sel.firstChild) sel.removeChild(sel.firstChild);
+        if (!ybProjects.length) {
+            var none = document.createElement('option');
+            none.value = '';
+            none.textContent = 'No projects';
+            sel.appendChild(none);
+        } else {
+            ybProjects.forEach(function(p){
+                var opt = document.createElement('option');
+                opt.value = p.id;
+                opt.textContent = p.name;
+                sel.appendChild(opt);
+            });
+        }
+        var add = document.createElement('option');
+        add.value = '__new__';
+        add.textContent = '+ New project…';
+        sel.appendChild(add);
+        sel.value = ybProjectId || '';
+    }
+
+    // Inline project name editor, shown in place of the selector
+    function ybNewProjectInline() {
+        var row = document.getElementById('yb-project-row');
+        var sel = document.getElementById('yb-project-select');
+        if (!row) return;
+        var old = row.querySelector('#yb-new-project-name');
+        if (old) { old.focus(); return; }
+        var inp = document.createElement('input');
+        inp.type = 'text';
+        inp.id = 'yb-new-project-name';
+        inp.placeholder = 'Project name';
+        inp.maxLength = 80;
+        inp.spellcheck = false;
+        inp.setAttribute('autocomplete', 'off');
+        if (sel) sel.style.display = 'none';
+        row.appendChild(inp);
+        inp.focus();
+        var done = false;
+        function finish(save) {
+            if (done) return;
+            done = true;
+            var v = ybClean(inp.value);
+            if (inp.parentNode) inp.parentNode.removeChild(inp);
+            if (sel) sel.style.display = '';
+            if (save && v) ybCreateProject(v);
+            else if (sel) sel.value = ybProjectId || '';
+        }
+        inp.addEventListener('keydown', function(e){
+            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+            e.stopPropagation();
+        });
+        inp.addEventListener('blur', function(){ finish(false); });
+    }
+
+    function ybCreateProject(name) {
+        ybMsg('Creating project ' + name + '...');
+        ybApi('/api/projects/create', { name: name }).then(function(d){
+            if (!(d.__ok && d.success && d.project)) {
+                ybMsg((d && d.error) || 'Could not create the project');
+                ybRenderProjectSelect();
+                return;
+            }
+            ybProjectId = d.project.id;
+            ybMsg('Project ' + d.project.name + ' created');
+            ybLoadDrafts(ybProjectId).then(function(){
+                // fresh project: offer to name its first draft right away
+                if (!ybDrafts.length) ybStartCreate();
+            });
+        });
+    }
+
+    // Project selector: pick a project (its drafts go below) or create a new one
+    function ybProjectChange(e) {
+        var sel = e.target;
+        var v = sel.value;
+        if (v === '__new__') {
+            sel.value = ybProjectId || '';
+            ybNewProjectInline();
+            return;
+        }
+        if (!v || v === ybProjectId) return;
+        ybProjectId = v;
+        ybLoadDrafts(v).then(function(){
+            if (!ybDrafts.length) {
+                ybMsg('No drafts in this project yet - press + to create one');
+                return;
+            }
+            // the chat follows the selected project: open its first draft when needed
+            if (!ybDrafts.some(function(d){ return d.active; })) ybSwitchDraft(ybDrafts[0].name);
+        });
+    }
+
     function ybRenderDrafts(data) {
         currentDraft = data.active || '';
         ybDrafts = data.drafts || [];
+        if (Array.isArray(data.projects)) ybProjects = data.projects;
+        if (data.company && data.company.name) ybSetCompany(data.company.name);
+        if (data.projectId) ybProjectId = data.projectId;
+        else if (!ybProjects.length) ybProjectId = '';
         if (draftsCount) draftsCount.textContent = ybDrafts.length ? String(ybDrafts.length) : '';
         if (!ybCreating) ybRenderStrip();
         ybRenderAll();
+        ybRenderProjectSelect();
     }
 
-    function ybLoadDrafts() {
-        return ybApi('/api/drafts').then(function(d){ if (d.__ok) ybRenderDrafts(d); });
+    function ybLoadDrafts(projectId) {
+        var pid = (projectId === undefined) ? ybProjectId : projectId;
+        var urlp = '/api/drafts' + (pid ? '?project=' + encodeURIComponent(pid) : '');
+        return ybApi(urlp).then(function(d){ if (d.__ok) ybRenderDrafts(d); });
     }
 
     // ---------- Draft order (saved in the user json) ----------
@@ -1400,18 +1566,19 @@ const html = `<!DOCTYPE html>
         name = ybClean(name);
         if (!name) { ybMsg('Type a draft name'); return; }
         ybMsg('Creating ' + name + '...');
-        ybApi('/api/drafts/create', { name: name }).then(function(d){
+        ybApi('/api/drafts/create', { name: name, projectId: ybProjectId }).then(function(d){
             ybCreating = false;
             if (d.__ok && d.success) {
                 if (newDraftInput) newDraftInput.value = '';
                 localStorage.removeItem('chatHistory');
                 chatContent.innerHTML = '';
-                ybLoadDrafts();
+                if (d.projectId) ybProjectId = d.projectId;
+                ybLoadDrafts(ybProjectId);
                 ybMsg('Created ' + name);
                 ybHideDrafts();
             } else {
                 ybMsg((d && d.error) || 'Create failed');
-                ybLoadDrafts();
+                ybLoadDrafts(ybProjectId);
             }
         });
     }
@@ -1428,6 +1595,7 @@ const html = `<!DOCTYPE html>
 
     // Buttons
     if (draftsAdd) draftsAdd.addEventListener('click', ybStartCreate);
+    ybOn('yb-project-select', 'change', ybProjectChange);
     if (draftsCfg) draftsCfg.addEventListener('click', function(){
         if (draftsPanel && draftsPanel.classList.contains('open')) ybHideDrafts();
         else ybShowDrafts('cfg');
@@ -1686,7 +1854,9 @@ const html = `<!DOCTYPE html>
     }
 
     function onDragStart(e) {
-        if (e.target.closest('input, button, #close-icon, #yb-actions, .yb-pop')) return;
+        // Never start a drag from form controls: preventDefault() here would block
+        // the native <select> dropdown and turn the click into a close/open toggle.
+        if (e.target.closest('input, textarea, select, option, button, #close-icon, #yb-actions, .yb-pop, #yb-project-row')) return;
         e.preventDefault();
 
         const point = e.touches ? e.touches[0] : e;
