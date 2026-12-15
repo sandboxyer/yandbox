@@ -2595,13 +2595,13 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                     const activeDraft = path.basename(process.cwd());
                     if (draftOwnedByCompany(activeDraft, company)) {
                         const dbHtml = getPageHtml(activeDraft);
-                        res.end(dbHtml !== null ? dbHtml : EMPTY_PAGE);
+                        res.end(dbHtml !== null ? extractHtmlDocument(dbHtml) : EMPTY_PAGE);
                         return;
                     }
                     const firstDraft = userFirstDraft(company, u);
                     if (!firstDraft) { res.end(EMPTY_PAGE); return; }
                     const dbHtml = getPageHtml(firstDraft);
-                    res.end(dbHtml !== null ? dbHtml : EMPTY_PAGE);
+                    res.end(dbHtml !== null ? extractHtmlDocument(dbHtml) : EMPTY_PAGE);
                     return;
                 }
                 const filePath = path.join(process.cwd(), pathname);
@@ -3189,6 +3189,7 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
             finalHtml = finalHtml.replace(/^```html\s*\n?/i, '');
             finalHtml = finalHtml.replace(/\n?```\s*$/i, '');
             finalHtml = finalHtml.replace(/^```\s*\n?/i, '');
+            finalHtml = extractHtmlDocument(finalHtml);
             finalHtml = finalHtml.replace(/\n?```\s*$/i, '');
             
             if (!finalHtml || finalHtml.length < 20) {
@@ -3780,6 +3781,24 @@ function resolveDraftId(name) {
 
 function newDraftId() {
     return 'd-' + Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex');
+}
+
+// Models sometimes answer with a sentence (and a ```html fence) before the document.
+// Keep only the HTML document: drop plain text before <!DOCTYPE>/<html> and after </html>.
+function extractHtmlDocument(html) {
+    if (typeof html !== 'string') return html;
+    const m = /<!doctype\s+html|<html[\s>]/i.exec(html);
+    if (!m) return html;
+    let out = html;
+    if (m.index > 0 && out.slice(0, m.index).indexOf('<') === -1) {
+        out = out.slice(m.index);
+    }
+    const end = out.toLowerCase().lastIndexOf('</html>');
+    if (end !== -1) {
+        const tail = out.slice(end + 7);
+        if (tail.trim() && tail.indexOf('<') === -1) out = out.slice(0, end + 7);
+    }
+    return out;
 }
 
 // ----- Page content in the database (last HTML version + history) -----
