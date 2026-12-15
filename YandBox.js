@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import { fsyncSync, copyFileSync } from 'fs';
 import { cpSync, realpathSync } from 'fs';
 import { AsyncLocalStorage } from 'async_hooks';
+import { createRequire } from 'module';
 
 // Per-generation async context: the shared fetch wrapper attaches the AbortSignal
 // of the generation that issued the call, so several generations can run at the
@@ -305,8 +306,34 @@ const DB_SKIP = Symbol('skip');
 const DB_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 const DB_STATS = { hits: 0, reads: 0, commits: 0, ops: 0, waits: 0, ms: [] };
 
-class JsonDb {
+// ============ DATABASE ENGINE CONTRACT ============
+// Every engine (JSON files, SQLite, PostgreSQL...) hands the app "stores". A store holds ONE
+// document (the main database, or one per-user database) and implements:
+//   load()                 the whole document (sync, cached; never mutate it outside tx/txSync)
+//   tx(fn) / txSync(fn)    fn(doc) mutates the document and returns a value; returning DB_SKIP = nothing to save
+//   exists() size()        presence / size in bytes
+//   backup(label) listBackups() restore(name, patch)   names look like "<base>.<iso>.<label>.json"
+//   remove(label)          backup + delete the document
+//   importData(doc)        replace the whole document (used by migration)
+//   idle()                 promise that resolves when queued writes are committed
+// Engines that only know how to read / write one document extend DbDocStore (see below) instead.
+class DbStore {
+    load() { throw new Error('load() not implemented'); }
+    tx(fn) { throw new Error('tx() not implemented'); }
+    txSync(fn) { throw new Error('txSync() not implemented'); }
+    exists() { throw new Error('exists() not implemented'); }
+    size() { return 0; }
+    listBackups() { return []; }
+    backup(label) { return null; }
+    restore(name, patch) { throw new Error('restore() is not supported by this engine'); }
+    remove(label) { throw new Error('remove() not implemented'); }
+    importData(data) { throw new Error('importData() not implemented'); }
+    idle() { return Promise.resolve(); }
+}
+
+class JsonDb extends DbStore {
     constructor(file, { init, normalize }) {
+        super();
         this.file = file;
         this.lockPath = file + '.lock';
         this.backupDir = path.join(path.dirname(file), 'backups');
@@ -567,7 +594,574 @@ class JsonDb {
             this._unlock();
         }
     }
+
+    exists() {
+        return existsSync(this.file);
+    }
+
+    size() {
+        try { return statSync(this.file).size; } catch (err) { return 0; }
+    }
+
+    // Backup, then delete the database file (a database is dropped)
+    remove(label) {
+        this._lockSync();
+        try {
+            this.backup(label);
+            unlinkSync(this.file);
+            this._forget();
+        } finally {
+            this._unlock();
+        }
+    }
+
+    // Replace the whole content (migration target). A previous file, if any, is backed up first
+    importData(data) {
+        const clean = this.normalize(data);
+        this._lockSync();
+        try {
+            this.backup('pre-import');
+            this._write(clean);
+        } finally {
+            this._unlock();
+        }
+    }
+
+    // Resolves when every queued write has been committed
+    async idle() {
+        while (this.scheduled || this.queue.length) await new Promise(r => setImmediate(r));
+    }
 }
+
+// ============ DATABASE LAYER (one high layer, any engine, easy to plug) ============
+// Pieces:
+//   DbStore / DbDocStore   what an engine implements
+//   connector              how to reach one kind of database and build its stores
+//   DB                     THE layer used by the whole app: handles, active engine, migration, metrics
+//
+// Connector contract. Drop a .mjs file exporting one in ._/connectors or ~/.yandbox/db/connectors:
+//   export default {
+//     type: 'postgres', label: 'PostgreSQL',
+//     fields: [{ name: 'url', label: 'Connection string', secret: true }],   // asked by the migrate screen
+//     connect(options, { DbDocStore, DbStore, DB_SKIP }) { ... return connection; }   // may be async
+//   };
+//   connection = { describe(), open(scope, { init, normalize }) -> store, listUserDbs() -> [{ userId, name }], close() }
+//   scope      = { kind: 'main' } | { kind: 'user', userId, name }
+// open() must be synchronous and load() must answer from memory: engines that live on a network keep a
+// snapshot hydrated in connect() and persist it in writeDoc (or implement DbStore directly).
+
+function dbScopeKey(scope) {
+    return scope.kind === 'main' ? 'main' : 'user:' + scope.userId + ':' + scope.name;
+}
+
+// Store for engines that can only read / write a whole document. Implement readDoc(), writeDoc(doc)
+// and deleteDoc(); optionally signature() (cheap change detector, for multi-process use) and the
+// backup hooks saveBackup / listBackupNames / readBackup / dropBackup.
+class DbDocStore extends DbStore {
+    constructor(scope, { init, normalize }) {
+        super();
+        this.scope = scope;
+        this.key = dbScopeKey(scope);
+        this.base = scope.kind === 'main' ? 'main' : scope.name;
+        this.init = init;
+        this.normalize = normalize;
+        this.cache = null;
+        this.sig = undefined;
+        this.lastAuto = 0;
+    }
+
+    readDoc() { throw new Error('readDoc() not implemented'); }
+    writeDoc(doc) { throw new Error('writeDoc() not implemented'); }
+    deleteDoc() { throw new Error('deleteDoc() not implemented'); }
+    signature() { return undefined; }
+    sizeDoc() {
+        const raw = this.readDoc();
+        return raw ? JSON.stringify(raw).length : 0;
+    }
+    saveBackup(name, text) {}
+    listBackupNames() { return []; }
+    readBackup(name) { throw new Error('Backup not found'); }
+    dropBackup(name) {}
+
+    get hasBackups() {
+        return this.saveBackup !== DbDocStore.prototype.saveBackup;
+    }
+
+    load() {
+        const sig = this.signature();
+        if (this.cache && sig === this.sig) return this.cache;
+        const raw = this.readDoc();
+        if (raw === null || raw === undefined) {
+            const fresh = this.normalize(this.init());
+            this._save(fresh);
+            return fresh;
+        }
+        this.cache = this.normalize(raw);
+        this.sig = sig;
+        return this.cache;
+    }
+
+    _save(data) {
+        data.meta.revision = (data.meta.revision || 0) + 1;
+        data.meta.updatedAt = new Date().toISOString();
+        try { this._autoBackup(); } catch (err) {}
+        this.writeDoc(data);
+        this.cache = data;
+        this.sig = this.signature();
+    }
+
+    // At most one automatic snapshot every 10 minutes, the last 10 are kept
+    _autoBackup() {
+        if (!this.hasBackups || Date.now() - this.lastAuto < 600000) return;
+        this.lastAuto = Date.now();
+        this.backup('auto');
+        this.listBackups().filter(f => f.endsWith('.auto.json')).slice(10).forEach(f => this.dropBackup(f));
+    }
+
+    // fn works on a copy: when it throws, nothing was changed
+    txSync(fn) {
+        const data = structuredClone(this.load());
+        const result = fn(data);
+        if (result !== DB_SKIP) this._save(data);
+        return result;
+    }
+
+    tx(fn) {
+        return new Promise((resolve, reject) => {
+            setImmediate(() => {
+                try { resolve(this.txSync(fn)); } catch (err) { reject(err); }
+            });
+        });
+    }
+
+    exists() {
+        const raw = this.readDoc();
+        return raw !== null && raw !== undefined;
+    }
+
+    size() {
+        try { return this.sizeDoc(); } catch (err) { return 0; }
+    }
+
+    listBackups() {
+        try {
+            return this.listBackupNames().filter(f => f.startsWith(this.base + '.') && f.endsWith('.json')).sort().reverse();
+        } catch (err) {
+            return [];
+        }
+    }
+
+    backup(label) {
+        if (!this.hasBackups) return null;
+        const raw = this.readDoc();
+        if (raw === null || raw === undefined) return null;
+        const name = this.base + '.' + new Date().toISOString().replace(/[:.]/g, '-') + '.' + label + '.json';
+        this.saveBackup(name, JSON.stringify(raw));
+        return name;
+    }
+
+    restore(name, patch) {
+        const data = this.normalize(JSON.parse(this.readBackup(path.basename(name))));
+        if (patch) patch(data);
+        this.backup('pre-restore');
+        this._save(data);
+    }
+
+    remove(label) {
+        this.backup(label);
+        this.deleteDoc();
+        this.cache = null;
+        this.sig = undefined;
+    }
+
+    importData(data) {
+        const clean = this.normalize(data);
+        this.backup('pre-import');
+        this._save(clean);
+    }
+}
+
+// ---------- Metrics: requests per second and average response time of the active engine ----------
+const DB_METRICS = { buckets: new Map(), total: 0, since: Date.now(), muted: 0 };
+
+function dbMetricsRecord(ms) {
+    const m = DB_METRICS;
+    if (m.muted > 0) return;
+    const sec = Math.floor(Date.now() / 1000);
+    let b = m.buckets.get(sec);
+    if (!b) {
+        b = { n: 0, ms: 0 };
+        m.buckets.set(sec, b);
+        for (const k of [...m.buckets.keys()]) if (k < sec - 60) m.buckets.delete(k);
+    }
+    b.n++;
+    b.ms += ms;
+    m.total++;
+}
+
+function dbMetricsSnapshot() {
+    const m = DB_METRICS;
+    const now = Date.now();
+    const sec = Math.floor(now / 1000);
+    let n = 0, ms = 0, allN = 0, allMs = 0;
+    const spark = [];
+    for (let s = sec - 19; s <= sec; s++) {
+        const b = m.buckets.get(s);
+        spark.push(b ? b.n : 0);
+        if (b && s > sec - 10) { n += b.n; ms += b.ms; }
+    }
+    m.buckets.forEach(b => { allN += b.n; allMs += b.ms; });
+    const span = Math.max(1, Math.min(10, (now - m.since) / 1000));
+    return {
+        reqPerSec: n / span,
+        avgMs: n ? ms / n : (allN ? allMs / allN : 0),
+        total: m.total,
+        spark
+    };
+}
+
+// Order-independent comparison of two documents (engines may reorder keys)
+function dbCanon(v) {
+    if (Array.isArray(v)) return v.map(dbCanon);
+    if (isPlainObject(v)) {
+        const o = {};
+        Object.keys(v).sort().forEach(k => { o[k] = dbCanon(v[k]); });
+        return o;
+    }
+    return v;
+}
+
+function dbStripMeta(doc) {
+    const c = structuredClone(doc);
+    if (c.meta) {
+        delete c.meta.revision;
+        delete c.meta.updatedAt;
+    }
+    return c;
+}
+
+function dbCountRecords(data) {
+    if (Array.isArray(data.users)) {
+        const pages = data.data && isPlainObject(data.data.pages) ? Object.keys(data.data.pages).length : 0;
+        return data.users.length + data.companies.length + Object.keys(data.sessions).length + pages;
+    }
+    return Object.values(data.models || {}).reduce((n, m) => n + m.records.length, 0);
+}
+
+// What the app holds instead of a concrete store: it always talks to the ACTIVE engine,
+// measures every call, and follows an engine switch without anybody noticing.
+class DbHandle {
+    constructor(scope, opts) {
+        this.scope = scope;
+        this.opts = opts;
+        this.store = null;
+    }
+
+    get s() {
+        if (!this.store) {
+            const connection = DB._ensure();
+            this.store = connection.open(this.scope, this.opts);
+        }
+        return this.store;
+    }
+
+    get base() { return this.s.base; }
+
+    load() {
+        const t = performance.now();
+        try { return this.s.load(); } finally { dbMetricsRecord(performance.now() - t); }
+    }
+
+    txSync(fn) {
+        const t = performance.now();
+        try { return this.s.txSync(fn); } finally { dbMetricsRecord(performance.now() - t); }
+    }
+
+    tx(fn) {
+        const t = performance.now();
+        return Promise.resolve(this.s.tx(fn)).finally(() => dbMetricsRecord(performance.now() - t));
+    }
+
+    exists() { return this.s.exists(); }
+    size() { return this.s.size(); }
+    listBackups() { return this.s.listBackups(); }
+    backup(label) { return this.s.backup(label); }
+    restore(name, patch) { return this.s.restore(name, patch); }
+    remove(label) { return this.s.remove(label); }
+    importData(data) { return this.s.importData(data); }
+    idle() { return this.store ? this.store.idle() : Promise.resolve(); }
+}
+
+// ---------- Built-in connectors ----------
+// JSON files: the original engine, kept exactly as it was
+const DB_JSON_CONNECTOR = {
+    type: 'json',
+    label: 'JSON files',
+    fields: [],
+    connect() {
+        return {
+            describe: () => DB_ROOT,
+            open: (scope, opts) => new JsonDb(scope.kind === 'main' ? MAIN_DB_PATH : userDbPath(scope.userId, scope.name), opts),
+            listUserDbs: () => listUserDbs(),
+            close() {}
+        };
+    }
+};
+
+// SQLite (one file, every database is one row). Needs Node 22.5+ (node:sqlite). Also a small
+// example of how to plug an engine: a store only implements readDoc / writeDoc / deleteDoc (+ extras).
+const DB_SQLITE_CONNECTOR = {
+    type: 'sqlite',
+    label: 'SQLite (single file)',
+    fields: [{ name: 'file', label: 'SQLite file', default: path.join(DB_ROOT, 'yandbox.sqlite') }],
+    connect(options, kit) {
+        let sqlite;
+        try {
+            sqlite = createRequire(import.meta.url)('node:sqlite');
+        } catch (err) {
+            throw new Error('SQLite needs Node 22.5+ (node:sqlite): ' + err.message);
+        }
+        const file = String((options && options.file) || path.join(DB_ROOT, 'yandbox.sqlite'));
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        const db = new sqlite.DatabaseSync(file);
+        db.exec('PRAGMA journal_mode = WAL');
+        db.exec('CREATE TABLE IF NOT EXISTS docs (k TEXT PRIMARY KEY, rev INTEGER NOT NULL, body TEXT NOT NULL)');
+        db.exec('CREATE TABLE IF NOT EXISTS backups (k TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (k, name))');
+        const q = {
+            get: db.prepare('SELECT body FROM docs WHERE k = ?'),
+            rev: db.prepare('SELECT rev FROM docs WHERE k = ?'),
+            len: db.prepare('SELECT length(body) AS n FROM docs WHERE k = ?'),
+            put: db.prepare('INSERT INTO docs (k, rev, body) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET rev = excluded.rev, body = excluded.body'),
+            del: db.prepare('DELETE FROM docs WHERE k = ?'),
+            users: db.prepare("SELECT k FROM docs WHERE k LIKE 'user:%'"),
+            bput: db.prepare('INSERT OR REPLACE INTO backups (k, name, body) VALUES (?, ?, ?)'),
+            blist: db.prepare('SELECT name FROM backups WHERE k = ?'),
+            bget: db.prepare('SELECT body FROM backups WHERE k = ? AND name = ?'),
+            bdel: db.prepare('DELETE FROM backups WHERE k = ? AND name = ?')
+        };
+
+        class SqliteStore extends kit.DbDocStore {
+            readDoc() { const r = q.get.get(this.key); return r ? JSON.parse(r.body) : null; }
+            writeDoc(doc) { q.put.run(this.key, doc.meta.revision || 0, JSON.stringify(doc)); }
+            deleteDoc() { q.del.run(this.key); }
+            signature() { const r = q.rev.get(this.key); return r ? String(r.rev) : null; }
+            sizeDoc() { const r = q.len.get(this.key); return r ? r.n : 0; }
+            saveBackup(name, text) { q.bput.run(this.key, name, text); }
+            listBackupNames() { return q.blist.all(this.key).map(r => r.name); }
+            readBackup(name) {
+                const r = q.bget.get(this.key, name);
+                if (!r) throw new Error('Backup not found');
+                return r.body;
+            }
+            dropBackup(name) { q.bdel.run(this.key, name); }
+        }
+
+        return {
+            describe: () => file,
+            open: (scope, opts) => new SqliteStore(scope, opts),
+            listUserDbs: () => q.users.all().map(r => {
+                const parts = String(r.k).split(':');
+                return { userId: parts[1], name: parts[2] };
+            }),
+            close() { try { db.close(); } catch (err) {} }
+        };
+    }
+};
+
+const DB_TOOLKIT = { DbStore, DbDocStore, JsonDb, DB_SKIP, dbScopeKey };
+const DB_ENGINE_PATH = path.join(GLOBAL_DIR, 'db-engine.json');
+
+// ---------- THE database layer ----------
+const DB = {
+    connectors: new Map(),
+    schemas: {},          // scope kind -> { init, normalize } (what a document of that kind looks like)
+    handles: new Set(),
+    active: null,         // { type, label, options, connection }
+    _inited: false,
+    _timer: null,
+
+    register(connector) {
+        if (!connector || !/^[a-z][a-z0-9_-]{0,23}$/.test(connector.type || '') || typeof connector.connect !== 'function') {
+            throw new Error('Invalid database connector');
+        }
+        this.connectors.set(connector.type, connector);
+        return this;
+    },
+
+    listConnectors() {
+        return [...this.connectors.values()];
+    },
+
+    defineSchema(kind, opts) {
+        this.schemas[kind] = opts;
+    },
+
+    // temp handles are not rebound on an engine switch (used for one-off calls)
+    handle(scope, opts, temp) {
+        if (!temp && opts && !this.schemas[scope.kind]) this.schemas[scope.kind] = opts;
+        const h = new DbHandle(scope, opts || this.schemas[scope.kind]);
+        if (!temp) this.handles.add(h);
+        return h;
+    },
+
+    listUserDbs() {
+        return this._ensure().listUserDbs();
+    },
+
+    _config() {
+        try {
+            const c = JSON.parse(readFileSync(DB_ENGINE_PATH, 'utf8'));
+            if (c && typeof c.type === 'string') return { type: c.type, options: isPlainObject(c.options) ? c.options : {} };
+        } catch (err) {}
+        return { type: 'json', options: {} };
+    },
+
+    _saveConfig(type, options) {
+        mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
+        const tmp = DB_ENGINE_PATH + '.' + process.pid + '.tmp';
+        writeFileSync(tmp, JSON.stringify({ type, options, switchedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
+        renameSync(tmp, DB_ENGINE_PATH);
+    },
+
+    _missing(type) {
+        return new Error('Database engine "' + type + '" is configured but its connector is not installed. ' +
+            'Put the connector in ' + path.join(DB_ROOT, 'connectors') + ' or delete ' + DB_ENGINE_PATH + ' to go back to JSON.');
+    },
+
+    // Synchronous access to the active connection (the JSON engine starts without any init)
+    _ensure() {
+        if (this.active) return this.active.connection;
+        const cfg = this._config();
+        const connector = this.connectors.get(cfg.type);
+        if (!connector) throw this._missing(cfg.type);
+        const connection = connector.connect(cfg.options, DB_TOOLKIT);
+        if (connection && typeof connection.then === 'function') {
+            connection.catch(() => {});
+            throw new Error('Database engine "' + cfg.type + '" starts asynchronously: call await DB.init() first');
+        }
+        this._activate(connector, cfg.options, connection);
+        return connection;
+    },
+
+    _activate(connector, options, connection) {
+        const previous = this.active;
+        this.active = { type: connector.type, label: connector.label || connector.type, options, connection };
+        this.handles.forEach(h => { h.store = null; });
+        if (previous) {
+            DB_METRICS.buckets.clear();
+            DB_METRICS.total = 0;
+            DB_METRICS.since = Date.now();
+            try { if (previous.connection && previous.connection.close) previous.connection.close(); } catch (err) {}
+        }
+        // another process may switch the engine: follow it
+        if (!this._timer) {
+            this._timer = setInterval(() => this._follow(), 3000);
+            this._timer.unref();
+        }
+    },
+
+    async _follow() {
+        try {
+            const cfg = this._config();
+            const a = this.active;
+            if (!a || (cfg.type === a.type && JSON.stringify(cfg.options) === JSON.stringify(a.options))) return;
+            const connector = this.connectors.get(cfg.type);
+            if (!connector) return;
+            const connection = await connector.connect(cfg.options, DB_TOOLKIT);
+            this._activate(connector, cfg.options, connection);
+        } catch (err) {}
+    },
+
+    async _loadPlugins() {
+        for (const dir of [path.join(APP_DIR, '._', 'connectors'), path.join(DB_ROOT, 'connectors')]) {
+            let files = [];
+            try { files = readdirSync(dir).filter(f => /\.(mjs|js)$/.test(f)).sort(); } catch (err) { continue; }
+            for (const f of files) {
+                try {
+                    const mod = await import('file://' + path.join(dir, f));
+                    this.register(mod.default);
+                } catch (err) {
+                    console.log('\x1b[31m✗ Database connector ' + f + ': ' + err.message + '\x1b[0m');
+                }
+            }
+        }
+    },
+
+    // Loads the plugged connectors and connects the configured engine
+    async init() {
+        if (this._inited) return;
+        this._inited = true;
+        await this._loadPlugins();
+        if (this.active) return;
+        const cfg = this._config();
+        const connector = this.connectors.get(cfg.type);
+        if (!connector) throw this._missing(cfg.type);
+        this._activate(connector, cfg.options, await connector.connect(cfg.options, DB_TOOLKIT));
+    },
+
+    // Active engine + live numbers: { type, label, where, reqPerSec, avgMs, total, spark }
+    stats() {
+        this._ensure();
+        const a = this.active;
+        return Object.assign({
+            type: a.type,
+            label: a.label,
+            where: a.connection.describe ? String(a.connection.describe()) : ''
+        }, dbMetricsSnapshot());
+    },
+
+    // Copy every database to another engine, verify each copy, then switch. The old data stays untouched.
+    async migrate(type, options, log) {
+        log = log || (() => {});
+        const connector = this.connectors.get(type);
+        if (!connector) throw new Error('Unknown database engine "' + type + '"');
+        options = isPlainObject(options) ? options : {};
+        this._ensure();
+        const from = this.active;
+        if (from.type === type && JSON.stringify(from.options) === JSON.stringify(options)) {
+            throw new Error('Already using this engine');
+        }
+        log('Waiting for pending writes...');
+        await Promise.all([...this.handles].map(h => h.idle()));
+        log('Connecting to ' + (connector.label || type) + '...');
+        const target = await connector.connect(options, DB_TOOLKIT);
+        const report = { type, databases: 0, records: 0 };
+        try {
+            const scopes = [{ kind: 'main' }].concat(from.connection.listUserDbs().map(d => ({ kind: 'user', userId: d.userId, name: d.name })));
+            for (const scope of scopes) {
+                const schema = this.schemas[scope.kind];
+                const name = scope.kind === 'main' ? 'main' : scope.name;
+                const source = from.connection.open(scope, schema);
+                const sink = target.open(scope, schema);
+                let copy = null;
+                for (let attempt = 0; attempt < 5 && !copy; attempt++) {
+                    const snap = source.load();
+                    const revision = snap.meta.revision;
+                    const data = structuredClone(snap);
+                    await sink.importData(structuredClone(data));
+                    if (source.load().meta.revision === revision) copy = data;
+                }
+                if (!copy) throw new Error('"' + name + '" kept changing while it was copied - try again');
+                if (JSON.stringify(dbCanon(dbStripMeta(sink.load()))) !== JSON.stringify(dbCanon(dbStripMeta(copy)))) {
+                    throw new Error('Verification failed for "' + name + '"');
+                }
+                const count = dbCountRecords(copy);
+                report.databases++;
+                report.records += count;
+                log('✓ ' + name + ' (' + count + ' records)');
+            }
+            this._saveConfig(type, options);
+        } catch (err) {
+            try { if (target.close) await target.close(); } catch (e) {}
+            throw err;
+        }
+        this._activate(connector, options, target);
+        return report;
+    }
+};
+
+DB.register(DB_JSON_CONNECTOR);
+DB.register(DB_SQLITE_CONNECTOR);
 
 function isPlainObject(v) {
     return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -598,7 +1192,7 @@ function normalizeMainDb(db) {
     return db;
 }
 
-const mainDb = new JsonDb(MAIN_DB_PATH, {
+const mainDb = DB.handle({ kind: 'main' }, {
     normalize: normalizeMainDb,
     // first run: import the old users / config files (they are left untouched)
     init: () => {
@@ -656,37 +1250,37 @@ function normalizeUserDb(db) {
     return db;
 }
 
+function userDbKey(userId, name) {
+    if (!/^[A-Za-z0-9-]+$/.test(userId)) throw new Error('Invalid user id');
+    return userId + '/' + checkDbName(name);
+}
+
+const USER_DB_SCHEMA = {
+    normalize: normalizeUserDb,
+    init: () => { throw new Error('Database not found'); }
+};
+DB.defineSchema('user', USER_DB_SCHEMA);
+
 function openUserDb(userId, name) {
-    const file = userDbPath(userId, name);
-    if (!USER_DBS.has(file)) {
-        USER_DBS.set(file, new JsonDb(file, {
-            normalize: normalizeUserDb,
-            init: () => { throw new Error('Database not found'); }
-        }));
+    const key = userDbKey(userId, name);
+    if (!USER_DBS.has(key)) {
+        USER_DBS.set(key, DB.handle({ kind: 'user', userId, name }));
     }
-    return USER_DBS.get(file);
+    return USER_DBS.get(key);
 }
 
 function createUserDb(userId, name) {
     if (!userIndex().byId.has(userId)) throw new Error('User not found');
-    const file = userDbPath(userId, name);
-    if (existsSync(file)) throw new Error('Database already exists');
-    new JsonDb(file, {
+    userDbKey(userId, name);
+    if (openUserDb(userId, name).exists()) throw new Error('Database already exists');
+    DB.handle({ kind: 'user', userId, name }, {
         normalize: normalizeUserDb,
         init: () => ({ meta: { name, ownerId: userId, createdAt: new Date().toISOString() }, models: {} })
-    }).load();
+    }, true).load();
 }
 
 function deleteUserDb(userId, name) {
-    const db = openUserDb(userId, name);
-    db._lockSync();
-    try {
-        db.backup('deleted');
-        unlinkSync(db.file);
-        db._forget();
-    } finally {
-        db._unlock();
-    }
+    openUserDb(userId, name).remove('deleted');
 }
 
 function listUserDbs() {
@@ -4637,7 +5231,7 @@ function dbmOpen(entry) {
 
 function dbmDatabases() {
     const users = userIndex().byId;
-    return [{ main: true, name: 'main' }].concat(listUserDbs().map(d => {
+    return [{ main: true, name: 'main' }].concat(DB.listUserDbs().map(d => {
         const owner = users.get(d.userId);
         return { ...d, owner: owner ? owner.email : '(deleted user)' };
     }));
@@ -4663,7 +5257,7 @@ function dbmItems() {
     if (level === 0) {
         return dbmDatabases().map(d => {
             let size = 0;
-            try { size = statSync(dbmOpen(d).file).size; } catch (err) {}
+            try { size = dbmOpen(d).size(); } catch (err) {}
             return { value: d, text: clip(d.name, 20).padEnd(21) + clip(d.main ? 'system' : d.owner, 30).padEnd(31) + (size / 1024).toFixed(1) + ' KB' };
         });
     }
@@ -4723,7 +5317,11 @@ function dbmHeader() {
     });
     const total = DB_STATS.hits + DB_STATS.reads;
     const avg = DB_STATS.ms.length ? DB_STATS.ms.reduce((a, b) => a + b, 0) / DB_STATS.ms.length : 0;
+    const eng = DB.stats();
     return [
+        dbG('ENGINE  ') + '\x1b[1m' + clip(eng.label, 20) + '\x1b[0m' + dbG(' [' + eng.type + (eng.type === 'json' ? ' · legacy' : ' · plugged') + '] ') + clip(eng.where, 18),
+        dbG('LOAD    ') + '\x1b[32m' + eng.reqPerSec.toFixed(1) + '\x1b[0m req/s · avg \x1b[33m' + eng.avgMs.toFixed(2) + 'ms\x1b[0m ' +
+            dbG('(10s) ') + eng.total + dbG(' ops ') + '\x1b[34m' + dbSpark(eng.spark, 20) + '\x1b[0m',
         dbG('MAIN    ') + db.users.length + ' users · ' + Object.keys(db.sessions).length + ' sessions · rev ' + db.meta.revision,
         dbG('SIGNUPS ') + '\x1b[34m' + dbSpark(days, 14) + '\x1b[0m' + dbG(' 14 days    backups ') + mainDb.listBackups().length,
         dbG('PERF    ') + 'cache ' + (total ? Math.round(DB_STATS.hits / total * 100) : 0) + '% · ' + DB_STATS.commits + ' commits / ' +
@@ -4772,7 +5370,7 @@ function dbmBody(w) {
 
 function dbmKeys() {
     return dbK('↑↓ Enter') + dbG(' open ') + dbK('Esc') + dbG(' back ') + dbK('v') + dbG(' model ') +
-        dbK('b') + dbG(' backup ') + dbK('u') + dbG(' restore ') + dbK('c') + dbG(' check');
+        dbK('b') + dbG(' backup ') + dbK('u') + dbG(' restore ') + dbK('c') + dbG(' check ') + dbK('m') + dbG(' engine');
 }
 
 async function dbmAsk(label) {
@@ -4906,6 +5504,44 @@ async function dbmCheck() {
     setNotice(problems.length ? problems.length + ' problem(s), first: ' + problems[0] : entry.name + ' is healthy', !problems.length);
 }
 
+// Engine screen: shows the active engine and migrates EVERY database to another one
+async function dbmEngine() {
+    const active = DB.stats();
+    const items = DB.listConnectors().map(c => ({
+        label: (c.type === active.type ? '● ' : '○ ') + clip(c.label || c.type, 28) + '  [' + c.type + ']',
+        value: c
+    }));
+    const pick = await selectItem({
+        title: 'Database engine · migrate data',
+        info: [
+            '  \x1b[90mActive\x1b[0m   ' + active.label + ' [' + active.type + ']',
+            '  \x1b[90mWhere\x1b[0m    ' + clip(active.where, 40),
+            '  \x1b[90mPick the engine to move ALL databases to. The old data is kept.\x1b[0m'
+        ],
+        items,
+        initial: Math.max(0, items.findIndex(i => i.value.type === active.type)),
+        hint: '↑/↓ move · Enter migrate to it · Esc back'
+    });
+    if (!pick) return;
+    const connector = pick.value;
+    const options = {};
+    console.clear();
+    for (const field of connector.fields || []) {
+        const ask = field.secret ? questionHidden : question;
+        const typed = ((await ask('\x1b[36m' + field.label + (field.default !== undefined ? ' [' + field.default + ']' : '') + ':\x1b[0m \x1b[90m> \x1b[0m')) || '').trim();
+        options[field.name] = typed || (field.default !== undefined ? field.default : '');
+    }
+    if (!await dbmConfirm('Copy every database from ' + active.type + ' to ' + connector.type + ' and switch?')) {
+        return setNotice('Cancelled', false);
+    }
+    console.log();
+    const report = await DB.migrate(connector.type, options, line => console.log(' \x1b[90m' + line + '\x1b[0m'));
+    console.log('\n \x1b[32m✓ ' + report.databases + ' database(s), ' + report.records + ' record(s) copied and verified. Now using ' + (connector.label || connector.type) + '.\x1b[0m');
+    console.log(' \x1b[90mThe previous data was left untouched.\x1b[0m\n \x1b[90mPress any key\x1b[0m');
+    await readKey();
+    setNotice('Database engine is now ' + connector.type + ' (' + report.databases + ' databases migrated)');
+}
+
 async function dbmKey(k, run) {
     const level = DBM.path.length;
     const move = d => {
@@ -4928,6 +5564,7 @@ async function dbmKey(k, run) {
     });
     else if (k.name === 'u') await run(dbmRestore);
     else if (k.name === 'c') await run(dbmCheck);
+    else if (k.name === 'm') await run(dbmEngine);
     else if (DBM.model) return;
     else if ((k.name === 'return' || k.name === 'enter') && level < 3) {
         await run(async () => {
@@ -5255,7 +5892,13 @@ function dbFooter(tab) {
     return own ? [own, nav] : [nav];
 }
 
+// The dashboard's own refresh reads must not count as database load
 function dbDraw() {
+    DB_METRICS.muted++;
+    try { dbDrawInner(); } finally { DB_METRICS.muted--; }
+}
+
+function dbDrawInner() {
     ovSample();
     const w = dbW();
     const tab = DB_STATE.tab || 0;
@@ -5555,6 +6198,12 @@ async function runApp(config) {
 async function parseArgs() {
     const args = process.argv.slice(2);
     const config = {};
+    try {
+        await DB.init();
+    } catch (err) {
+        console.log('\x1b[31m✗ ' + err.message + '\x1b[0m');
+        process.exit(1);
+    }
     migrateLegacyConfig();
     migrateLegacyDrafts();
     let saved = loadGlobalSaved();
