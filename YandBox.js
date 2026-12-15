@@ -16,6 +16,7 @@ import { fsyncSync, copyFileSync } from 'fs';
 import { cpSync, realpathSync } from 'fs';
 import { AsyncLocalStorage } from 'async_hooks';
 import { createRequire } from 'module';
+import { spawn } from 'child_process';
 
 // Per-generation async context: the shared fetch wrapper attaches the AbortSignal
 // of the generation that issued the call, so several generations can run at the
@@ -314,6 +315,7 @@ const DB_STATS = { hits: 0, reads: 0, commits: 0, ops: 0, waits: 0, ms: [] };
 //   exists() size()        presence / size in bytes
 //   backup(label) listBackups() restore(name, patch)   names look like "<base>.<iso>.<label>.json"
 //   remove(label)          backup + delete the document
+//   purge()                delete the document AND all its backups (nothing is kept; used by the throughput test)
 //   importData(doc)        replace the whole document (used by migration)
 //   idle()                 promise that resolves when queued writes are committed
 // Engines that only know how to read / write one document extend DbDocStore (see below) instead.
@@ -327,6 +329,8 @@ class DbStore {
     backup(label) { return null; }
     restore(name, patch) { throw new Error('restore() is not supported by this engine'); }
     remove(label) { throw new Error('remove() not implemented'); }
+    // Delete the document AND its backups. Engines that keep backups on remove() should override it
+    purge() { this.remove('purge'); }
     importData(data) { throw new Error('importData() not implemented'); }
     idle() { return Promise.resolve(); }
 }
@@ -615,6 +619,23 @@ class JsonDb extends DbStore {
         }
     }
 
+    // Delete the database file AND its backups (nothing is kept); empty folders are removed too
+    purge() {
+        this._lockSync();
+        try {
+            try { unlinkSync(this.file); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+            this._forget();
+            for (const f of this.listBackups()) {
+                try { unlinkSync(path.join(this.backupDir, f)); } catch (err) {}
+            }
+        } finally {
+            this._unlock();
+        }
+        for (const dir of [this.backupDir, path.dirname(this.file)]) {
+            try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch (err) {}
+        }
+    }
+
     // Replace the whole content (migration target). A previous file, if any, is backed up first
     importData(data) {
         const clean = this.normalize(data);
@@ -716,6 +737,16 @@ class DbDocStore extends DbStore {
         this.lastAuto = Date.now();
         this.backup('auto');
         this.listBackups().filter(f => f.endsWith('.auto.json')).slice(10).forEach(f => this.dropBackup(f));
+    }
+
+    // Delete the document AND all its backups (nothing is kept)
+    purge() {
+        for (const f of this.listBackups()) {
+            try { this.dropBackup(f); } catch (err) {}
+        }
+        this.deleteDoc();
+        this.cache = null;
+        this.sig = undefined;
     }
 
     // fn works on a copy: when it throws, nothing was changed
@@ -888,6 +919,7 @@ class DbHandle {
     backup(label) { return this.s.backup(label); }
     restore(name, patch) { return this.s.restore(name, patch); }
     remove(label) { return this.s.remove(label); }
+    purge() { return this.s.purge(); }
     importData(data) { return this.s.importData(data); }
     idle() { return this.store ? this.store.idle() : Promise.resolve(); }
 }
@@ -5370,7 +5402,7 @@ function dbmBody(w) {
 
 function dbmKeys() {
     return dbK('↑↓ Enter') + dbG(' open ') + dbK('Esc') + dbG(' back ') + dbK('v') + dbG(' model ') +
-        dbK('b') + dbG(' backup ') + dbK('u') + dbG(' restore ') + dbK('c') + dbG(' check ') + dbK('m') + dbG(' engine');
+        dbK('b') + dbG(' backup ') + dbK('u') + dbG(' restore ') + dbK('c') + dbG(' check ') + dbK('t') + dbG(' test ') + dbK('m') + dbG(' engine');
 }
 
 async function dbmAsk(label) {
@@ -5565,6 +5597,7 @@ async function dbmKey(k, run) {
     else if (k.name === 'u') await run(dbmRestore);
     else if (k.name === 'c') await run(dbmCheck);
     else if (k.name === 'm') await run(dbmEngine);
+    else if (k.name === 't') await run(dbmThroughput);
     else if (DBM.model) return;
     else if ((k.name === 'return' || k.name === 'enter') && level < 3) {
         await run(async () => {
@@ -6456,6 +6489,620 @@ async function parseArgs() {
     }
 
     return config;
+}
+
+// ============ DATABASE THROUGHPUT TEST ============
+// Measures how much the ACTIVE database engine can take, whatever the engine is (JSON, SQLite, a plugged one).
+// It only talks to the database LAYER (DB.handle / tx / load / purge), never to a concrete engine:
+//  1. a private copy of the main database (users, companies, pages...) is created through the layer, so the
+//     real main database is only READ and stays intact (config / real sessions are NOT copied);
+//  2. virtual users (login / register / page switch / page save / new page) run against the copy in steps;
+//     each step adds more users until the latency or the error rate pass the limit;
+//  3. new pages copy the content of existing ones, so the database grows while it is tested;
+//  4. when the test ends (limit, q / Esc, Ctrl+C, error) everything it created is purged (copy + backups).
+// It runs in a SEPARATE process (node YandBox.js --throughput-test), started from the Database tab (key t).
+const TP_PREFIX = 'tp-';
+const TP_NAME = 'tpmain';
+const TP_PASSWORD = 'throughput-test-pw';
+const TP_DEFAULTS = { stepUsers: 25, stepSeconds: 5, p95Ms: 1000, maxUsers: 5000, maxMB: 256 };
+const TP_SAMPLE_HTML = '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Throughput page</title></head><body>' +
+    '<h1>Throughput test page</h1>' + '<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p>'.repeat(120) + '</body></html>';
+let TP_INDEX = { db: null, revision: -1, byId: null, byEmail: null };
+
+// Handle (through the active engine) of a private test database. seed() builds its first content.
+function tpHandle(userId, seed) {
+    return DB.handle({ kind: 'user', userId, name: TP_NAME }, {
+        normalize: normalizeMainDb,
+        init: () => {
+            if (!seed) throw new Error('Database not found');
+            return seed();
+        }
+    }, true);
+}
+
+// Purges test copies whose process is gone (crashed or killed runs). Returns how many were removed.
+function tpCleanupStale() {
+    let removed = 0;
+    let list = [];
+    try { list = DB.listUserDbs(); } catch (err) { return 0; }
+    for (const d of list) {
+        if (!d.userId.startsWith(TP_PREFIX) || d.name !== TP_NAME) continue;
+        const pid = parseInt(d.userId.split('-')[1], 10);
+        if (pid && isPidAlive(pid)) continue;
+        try {
+            tpHandle(d.userId).purge();
+            removed++;
+        } catch (err) {}
+    }
+    return removed;
+}
+
+// O(1) lookups of the copy, rebuilt only when its revision changes (same as the app does for main)
+function tpIndex(db) {
+    if (TP_INDEX.db !== db || TP_INDEX.revision !== db.meta.revision) {
+        TP_INDEX = {
+            db,
+            revision: db.meta.revision,
+            byId: new Map(db.users.map(u => [u.id, u])),
+            byEmail: new Map(db.users.map(u => [u.email, u]))
+        };
+    }
+    return TP_INDEX;
+}
+
+function tpNewStep() {
+    return { lat: [], ops: 0, errors: 0, kinds: {}, at: performance.now() };
+}
+
+function tpPercentile(sorted, p) {
+    if (!sorted.length) return 0;
+    return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+}
+
+function tpMainFacts(doc) {
+    return { revision: doc.meta.revision, users: doc.users.length, pages: Object.keys(doc.data.pages).length };
+}
+
+function tpWeighted() {
+    const r = Math.random() * 100;
+    if (r < 60) return 'switch';
+    if (r < 72) return 'login';
+    if (r < 76) return 'register';
+    if (r < 94) return 'create';
+    return 'save';
+}
+
+// Text version of a worker message (used when the test is started by hand, without the dashboard)
+function tpFormat(m) {
+    if (m.t === 'start') {
+        return 'Throughput test · ' + m.engine + ' [' + m.type + '] · copy ' + m.sandbox +
+            ' · main is read only (' + m.main.users + ' users, ' + m.main.pages + ' pages)';
+    }
+    if (m.t === 'step') {
+        return 'step ' + m.step + ': ' + m.users + ' users · ' + Math.round(m.opsPerSec) + ' ops/s · p50 ' + m.p50.toFixed(1) +
+            ' p95 ' + m.p95.toFixed(1) + ' p99 ' + m.p99.toFixed(1) + ' ms · errors ' + m.errors + ' · ' +
+            m.sizeMB.toFixed(1) + ' MB' + (m.degraded ? ' · DEGRADED' : '') + (m.lagMs > 200 ? ' · generator busy' : '');
+    }
+    if (m.t === 'cleanup') return 'cleanup: ' + m.state;
+    if (m.t === 'final') {
+        const L = [];
+        if (m.error) L.push('ERROR: ' + m.error);
+        L.push('Healthy up to ' + m.healthyUsers + ' concurrent users (' + m.stopReason + ')');
+        if (m.peak) L.push('Peak: ' + Math.round(m.peak.opsPerSec) + ' ops/s at ' + m.peak.users + ' users');
+        if (m.growth) {
+            L.push('Growth: pages ' + m.growth.pages[0] + ' -> ' + m.growth.pages[1] + ' · records ' + m.growth.records[0] + ' -> ' +
+                m.growth.records[1] + ' · ' + m.growth.sizeMB[0].toFixed(1) + ' -> ' + m.growth.sizeMB[1].toFixed(1) + ' MB');
+        }
+        L.push('Operations: ' + m.totalOps + ' · errors: ' + m.errors + (m.firstError ? ' (first: ' + m.firstError + ')' : ''));
+        if (m.main) {
+            L.push('Main database: ' + (m.main.after.revision === m.main.before.revision ? 'intact (revision ' + m.main.after.revision + ')'
+                : 'revision ' + m.main.before.revision + ' -> ' + m.main.after.revision + ' (changed by other activity, not by the test)'));
+        }
+        L.push('Cleanup: ' + (m.cleaned ? 'everything created by the test was purged' : 'FAILED ' + (m.cleanupError || '')));
+        return L.join('\n');
+    }
+    return null;
+}
+
+async function tpRun(opts, emit, ctl) {
+    const startedAt = Date.now();
+    const report = { t: 'final', ok: false, error: null, healthyUsers: 0, steps: 0, stopReason: '', cleaned: false, totalOps: 0, errors: 0 };
+    let sandbox = null;
+    let lagTimer = null;
+    let mainBefore = null;
+    try {
+        await DB.init();
+        tpCleanupStale();
+        const eng = DB.stats();
+        report.engine = eng.label;
+        report.type = eng.type;
+
+        // the real main database is only READ here
+        const main = mainDb.load();
+        mainBefore = tpMainFacts(main);
+        const sandboxId = TP_PREFIX + process.pid + '-' + crypto.randomBytes(3).toString('hex');
+        const cred = hashPassword(TP_PASSWORD);
+
+        sandbox = tpHandle(sandboxId, () => {
+            const doc = structuredClone(main);
+            const now = new Date().toISOString();
+            doc.models = {}; // also a valid per-user database shape
+            doc.meta = Object.assign({}, doc.meta, { name: TP_NAME, ownerId: sandboxId, throughputTest: true, createdAt: now });
+            doc.sessions = {};
+            doc.config = {};
+            doc.users.forEach(u => { u.salt = cred.salt; u.hash = cred.hash; });
+            if (!Object.keys(doc.data.pages).length) {
+                doc.data.pages['tp-seed'] = { html: TP_SAMPLE_HTML, updatedAt: now, versions: [] };
+            }
+            return doc;
+        });
+        const first = sandbox.load(); // creates the copy
+        const pageIds = Object.keys(first.data.pages);
+        const emails = first.users.map(u => u.email);
+        const before = { pages: pageIds.length, records: dbCountRecords(first), sizeMB: sandbox.size() / 1048576 };
+
+        emit({ t: 'start', engine: eng.label, type: eng.type, where: eng.where, sandbox: sandboxId, opts, main: mainBefore });
+
+        const total = { ops: 0, errors: 0, registered: 0, created: 0, bytes: 0, firstError: null };
+        let cur = tpNewStep();
+        let lagMax = 0;
+        let lagLast = performance.now();
+        lagTimer = setInterval(() => {
+            const n = performance.now();
+            lagMax = Math.max(lagMax, n - lagLast - 100);
+            lagLast = n;
+        }, 100);
+        lagTimer.unref();
+        let seq = 0;
+        const pick = list => list[Math.floor(Math.random() * list.length)];
+        const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+        const record = (kind, ms, err) => {
+            cur.ops++;
+            total.ops++;
+            cur.kinds[kind] = (cur.kinds[kind] || 0) + 1;
+            if (err) {
+                cur.errors++;
+                total.errors++;
+                if (!total.firstError) total.firstError = kind + ': ' + err.message;
+            } else if (cur.lat.length < 300000) {
+                cur.lat.push(ms);
+            }
+        };
+        const timed = async (kind, fn) => {
+            const t = performance.now();
+            try {
+                await fn();
+                record(kind, performance.now() - t, null);
+            } catch (err) {
+                record(kind, performance.now() - t, err);
+            }
+        };
+
+        // ---- the operations of a virtual user (same database work as the real handlers) ----
+        const register = async vu => {
+            const email = 'tp' + (++seq) + '-' + crypto.randomBytes(3).toString('hex') + '@throughput.test';
+            const out = await sandbox.tx(db => {
+                if (db.users.some(u => u.email === email)) return null;
+                const now = new Date().toISOString();
+                const user = { id: crypto.randomUUID(), email, salt: cred.salt, hash: cred.hash, createdAt: now, lastLoginAt: now };
+                db.users.push(user);
+                const project = defaultProject(now);
+                db.companies.push({
+                    id: crypto.randomUUID(),
+                    ownerId: user.id,
+                    name: 'Throughput Co',
+                    description: null,
+                    website: null,
+                    projects: [project],
+                    createdAt: now,
+                    updatedAt: now
+                });
+                return { userId: user.id, projectId: project.id, token: createSession(db, user.id) };
+            });
+            if (!out) throw new Error('email taken');
+            emails.push(email);
+            Object.assign(vu, out);
+            total.registered++;
+        };
+
+        const login = async vu => {
+            const user = tpIndex(sandbox.load()).byEmail.get(pick(emails));
+            if (!user) throw new Error('user not found');
+            const out = await sandbox.tx(db => {
+                const current = db.users.find(u => u.id === user.id);
+                if (!current) return null;
+                current.lastLoginAt = new Date().toISOString();
+                const company = db.companies.find(c => c.ownerId === current.id);
+                return {
+                    userId: current.id,
+                    projectId: company && company.projects.length ? company.projects[0].id : null,
+                    token: createSession(db, current.id)
+                };
+            });
+            if (!out) throw new Error('user not found');
+            Object.assign(vu, out);
+        };
+
+        // page switch: check the session, find the user, read the full page HTML
+        const switchPage = vu => {
+            const db = sandbox.load();
+            const s = db.sessions[sha(vu.token)];
+            if (!s || s.expires < Date.now()) throw new Error('session not found');
+            if (!tpIndex(db).byId.get(s.userId)) throw new Error('user not found');
+            const page = db.data.pages[pick(pageIds)];
+            if (!page || typeof page.html !== 'string') throw new Error('page not found');
+            total.bytes += page.html.length;
+        };
+
+        const savePage = async () => {
+            const id = pick(pageIds);
+            const n = ++seq;
+            await sandbox.tx(db => {
+                const page = db.data.pages[id];
+                if (!page || typeof page.html !== 'string') throw new Error('page not found');
+                const now = new Date().toISOString();
+                page.html = page.html.replace(/<!-- edit \d+ -->$/, '') + '<!-- edit ' + n + ' -->';
+                page.updatedAt = now;
+                if (!Array.isArray(page.versions)) page.versions = [];
+                page.versions.push({ timestamp: new Date().toLocaleString(), request: 'throughput edit ' + n, html: page.html });
+                if (page.versions.length > 10) page.versions = page.versions.slice(-10);
+            });
+        };
+
+        // grows the database: a new page with the same content as an existing one
+        const createPage = async vu => {
+            const sourceId = pick(pageIds);
+            const id = 'tp-d-' + (++seq) + '-' + crypto.randomBytes(2).toString('hex');
+            await sandbox.tx(db => {
+                const src = db.data.pages[sourceId];
+                const html = src && typeof src.html === 'string' ? src.html : TP_SAMPLE_HTML;
+                db.data.pages[id] = { html, updatedAt: new Date().toISOString(), versions: [] };
+                db.data.draftName[id] = 'Throughput ' + id.slice(-8);
+                if (vu.projectId) db.data.draftProject[id] = vu.projectId;
+            });
+            pageIds.push(id);
+            total.created++;
+        };
+
+        const act = (kind, vu) => {
+            if (kind === 'switch') return switchPage(vu);
+            if (kind === 'login') return login(vu);
+            if (kind === 'register') return register(vu);
+            if (kind === 'create') return createPage(vu);
+            return savePage();
+        };
+
+        const vuLoop = async vu => {
+            const start = emails.length && Math.random() < 0.5 ? 'login' : 'register';
+            await timed(start, () => act(start, vu));
+            while (!ctl.stop) {
+                await sleep(40 + Math.random() * 160);
+                if (ctl.stop) break;
+                const kind = vu.token ? tpWeighted() : 'register';
+                await timed(kind, () => act(kind, vu));
+            }
+        };
+
+        // ---- steps: more users every step until the limit shows up ----
+        const vus = [];
+        const loops = [];
+        let bad = 0;
+        let peak = null;
+        let lastTickOps = 0;
+        let lastTick = Date.now();
+        while (!ctl.stop) {
+            const add = Math.min(opts.stepUsers, opts.maxUsers - vus.length);
+            for (let i = 0; i < add; i++) {
+                const vu = {};
+                vus.push(vu);
+                loops.push(vuLoop(vu));
+            }
+            cur = tpNewStep();
+            lagMax = 0;
+            const stepEnd = Date.now() + opts.stepSeconds * 1000;
+            while (!ctl.stop && Date.now() < stepEnd) {
+                await sleep(Math.min(1000, Math.max(10, stepEnd - Date.now())));
+                const now = Date.now();
+                emit({
+                    t: 'tick',
+                    users: vus.length,
+                    opsPerSec: (total.ops - lastTickOps) / Math.max(0.001, (now - lastTick) / 1000),
+                    ops: total.ops,
+                    errors: total.errors,
+                    pages: pageIds.length,
+                    step: report.steps + 1
+                });
+                lastTickOps = total.ops;
+                lastTick = now;
+            }
+            if (ctl.stop) break;
+
+            const secs = Math.max(0.001, (performance.now() - cur.at) / 1000);
+            const lat = cur.lat.sort((a, b) => a - b);
+            const doc = sandbox.load();
+            const sizeMB = sandbox.size() / 1048576;
+            const step = {
+                t: 'step',
+                step: ++report.steps,
+                users: vus.length,
+                ops: cur.ops,
+                opsPerSec: cur.ops / secs,
+                p50: tpPercentile(lat, 0.5),
+                p95: tpPercentile(lat, 0.95),
+                p99: tpPercentile(lat, 0.99),
+                max: lat.length ? lat[lat.length - 1] : 0,
+                errors: cur.errors,
+                errRate: cur.ops ? cur.errors / cur.ops : 1,
+                lagMs: Math.round(lagMax),
+                sizeMB,
+                records: dbCountRecords(doc),
+                pages: pageIds.length,
+                kinds: cur.kinds
+            };
+            step.degraded = cur.ops === 0 || step.p95 > opts.p95Ms || step.errRate > 0.02;
+            emit(step);
+
+            if (!peak || step.opsPerSec > peak.opsPerSec) peak = { users: vus.length, opsPerSec: step.opsPerSec };
+            if (step.degraded) bad++;
+            else {
+                bad = 0;
+                report.healthyUsers = vus.length;
+            }
+
+            if (bad >= 2) {
+                ctl.stop = true;
+                ctl.reason = ctl.reason || 'limit reached: p95 above ' + opts.p95Ms + ' ms or errors above 2% at ' + vus.length + ' users';
+            } else if (vus.length >= opts.maxUsers) {
+                ctl.stop = true;
+                ctl.reason = ctl.reason || 'max users (' + opts.maxUsers + ') reached without hitting the limit';
+            } else if (sizeMB >= opts.maxMB) {
+                ctl.stop = true;
+                ctl.reason = ctl.reason || 'size cap (' + opts.maxMB + ' MB) reached';
+            }
+        }
+
+        // ---- finish: let the virtual users end, then measure the final state ----
+        ctl.stop = true;
+        await Promise.race([Promise.allSettled(loops), sleep(20000)]);
+        await sandbox.idle();
+        const end = sandbox.load();
+        report.growth = {
+            pages: [before.pages, pageIds.length],
+            records: [before.records, dbCountRecords(end)],
+            sizeMB: [before.sizeMB, sandbox.size() / 1048576]
+        };
+        report.peak = peak;
+        report.totalOps = total.ops;
+        report.errors = total.errors;
+        report.firstError = total.firstError;
+        report.registered = total.registered;
+        report.pagesCreated = total.created;
+        report.bytesServed = total.bytes;
+        report.stopReason = ctl.reason || 'stopped';
+    } catch (err) {
+        report.error = err.message;
+        report.stopReason = report.stopReason || 'error';
+    } finally {
+        if (lagTimer) clearInterval(lagTimer);
+        emit({ t: 'cleanup', state: 'purging the test database' });
+        if (sandbox) {
+            try { await sandbox.idle(); } catch (err) {}
+            try {
+                sandbox.purge();
+                report.cleaned = !sandbox.exists();
+            } catch (err) {
+                report.cleanupError = err.message;
+            }
+        } else {
+            report.cleaned = true;
+        }
+        tpCleanupStale();
+        try {
+            if (mainBefore) report.main = { before: mainBefore, after: tpMainFacts(mainDb.load()) };
+        } catch (err) {}
+        emit({ t: 'cleanup', state: report.cleaned ? 'done' : 'FAILED' });
+    }
+    report.seconds = Math.round((Date.now() - startedAt) / 1000);
+    report.ok = !report.error && report.cleaned;
+    emit(report);
+    return report;
+}
+
+// Entry point of the separate process: node YandBox.js --throughput-test [--tp-json] [--step-users=N] ...
+async function throughputWorkerMain() {
+    const args = process.argv.slice(2);
+    const num = (name, def) => {
+        const a = args.find(x => x.startsWith('--' + name + '='));
+        const v = a ? Number(a.split('=')[1]) : NaN;
+        return Number.isFinite(v) && v > 0 ? v : def;
+    };
+    const opts = {
+        stepUsers: Math.floor(num('step-users', TP_DEFAULTS.stepUsers)),
+        stepSeconds: num('step-seconds', TP_DEFAULTS.stepSeconds),
+        p95Ms: num('p95', TP_DEFAULTS.p95Ms),
+        maxUsers: Math.floor(num('max-users', TP_DEFAULTS.maxUsers)),
+        maxMB: num('max-mb', TP_DEFAULTS.maxMB)
+    };
+    const json = args.includes('--tp-json');
+    const ctl = { stop: false, reason: '' };
+    const stop = reason => {
+        ctl.stop = true;
+        ctl.reason = ctl.reason || reason;
+    };
+    ['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(sig => process.on(sig, () => stop('stopped by user')));
+    process.stdout.on('error', () => stop('output closed'));
+    const emit = msg => {
+        const out = json ? JSON.stringify(msg) : tpFormat(msg);
+        if (!out) return;
+        try { process.stdout.write(out + '\n'); } catch (err) {}
+    };
+    let report;
+    try {
+        report = await tpRun(opts, emit, ctl);
+    } catch (err) {
+        report = { t: 'final', ok: false, error: err.message };
+        emit(report);
+    }
+    return report.ok ? 0 : 1;
+}
+
+// Dashboard (Database tab, key t): starts the test in its own process, shows it live and cleans up at the end
+async function dbmThroughput() {
+    const eng = DB.stats();
+    const opts = Object.assign({}, TP_DEFAULTS);
+    console.clear();
+    console.log(drawBox('Database throughput test', [[
+        '  \x1b[90mEngine\x1b[0m  ' + clip(eng.label, 24) + ' [' + eng.type + ']',
+        '  Main database: only READ, never changed',
+        '  Runs in another process, on a private copy',
+        '  that is purged when the test ends.',
+        '  Virtual users: login, register, switch page,',
+        '  save page, new page (copy of existing ones).'
+    ], [
+        '  +' + opts.stepUsers + ' users every ' + opts.stepSeconds + 's · p95 limit ' + opts.p95Ms + 'ms',
+        '  max ' + opts.maxUsers + ' users · max ' + opts.maxMB + ' MB'
+    ]]));
+    console.log('\n ' + dbK('Enter') + dbG(' start · ') + dbK('c') + dbG(' customize · ') + dbK('Esc') + dbG(' cancel'));
+    const first = await readKey();
+    if (first.name === 'c') {
+        const ask = async (label, key) => {
+            const v = Number(await dbmAsk(label + ' [' + opts[key] + ']'));
+            if (Number.isFinite(v) && v > 0) opts[key] = v;
+        };
+        console.clear();
+        await ask('Users added per step', 'stepUsers');
+        await ask('Seconds per step', 'stepSeconds');
+        await ask('Max p95 latency (ms)', 'p95Ms');
+        await ask('Max users', 'maxUsers');
+        await ask('Max database size (MB)', 'maxMB');
+    } else if (first.name !== 'return' && first.name !== 'enter') {
+        return setNotice('Throughput test cancelled', false);
+    }
+
+    const child = spawn(process.execPath, [
+        fileURLToPath(import.meta.url), '--throughput-test', '--tp-json',
+        '--step-users=' + Math.floor(opts.stepUsers), '--step-seconds=' + opts.stepSeconds, '--p95=' + opts.p95Ms,
+        '--max-users=' + Math.floor(opts.maxUsers), '--max-mb=' + opts.maxMB
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    const S = { start: null, tick: null, steps: [], cleanup: '', final: null, err: '', stopping: false, done: false };
+    const ms = v => (v < 100 ? v.toFixed(1) : String(Math.round(v)));
+    const draw = () => {
+        const head = [];
+        if (S.start) {
+            head.push('  \x1b[90mEngine\x1b[0m   ' + clip(S.start.engine, 22) + ' [' + S.start.type + ']');
+            head.push('  \x1b[90mMain DB\x1b[0m  ' + S.start.main.users + ' users · ' + S.start.main.pages + ' pages \x1b[32m(read only)\x1b[0m');
+            head.push('  \x1b[90mCopy\x1b[0m     ' + clip(S.start.sandbox, 40));
+        } else {
+            head.push('  Starting the test process...');
+        }
+        const live = [];
+        if (S.tick && !S.final) {
+            live.push('  \x1b[90musers\x1b[0m \x1b[1m' + S.tick.users + '\x1b[0m  \x1b[90mops/s\x1b[0m \x1b[32m' + Math.round(S.tick.opsPerSec) +
+                '\x1b[0m  \x1b[90mpages\x1b[0m ' + S.tick.pages + '  \x1b[90merr\x1b[0m ' + S.tick.errors);
+        }
+        const rows = [];
+        if (S.steps.length) {
+            rows.push(dbG('  ' + 'USERS'.padStart(6) + 'OPS/S'.padStart(8) + 'P50'.padStart(7) + 'P95'.padStart(7) + 'P99'.padStart(7) + 'ERR'.padStart(5) + 'MB'.padStart(8)));
+            S.steps.slice(-8).forEach(s => {
+                const line = '  ' + String(s.users).padStart(6) + String(Math.round(s.opsPerSec)).padStart(8) + ms(s.p50).padStart(7) +
+                    ms(s.p95).padStart(7) + ms(s.p99).padStart(7) + String(s.errors).padStart(5) + s.sizeMB.toFixed(1).padStart(8);
+                rows.push(s.degraded ? '\x1b[31m' + line + '\x1b[0m' : line);
+            });
+        }
+        const status = [];
+        const f = S.final;
+        if (f) {
+            if (f.error) status.push('\x1b[31m  Error: ' + clip(f.error, 46) + '\x1b[0m');
+            status.push('  \x1b[1mHealthy up to ' + f.healthyUsers + ' concurrent users\x1b[0m');
+            if (f.peak) status.push('  Peak ' + Math.round(f.peak.opsPerSec) + ' ops/s at ' + f.peak.users + ' users');
+            if (f.growth) {
+                status.push('  Pages ' + f.growth.pages[0] + ' -> ' + f.growth.pages[1] + ' · records ' + f.growth.records[0] + ' -> ' + f.growth.records[1]);
+                status.push('  Size ' + f.growth.sizeMB[0].toFixed(1) + ' MB -> ' + f.growth.sizeMB[1].toFixed(1) + ' MB');
+            }
+            status.push('  Ops ' + f.totalOps + ' · errors ' + f.errors);
+            status.push('  Stop: ' + clip(f.stopReason || '-', 46));
+            if (f.main) {
+                status.push('  Main DB: ' + (f.main.after.revision === f.main.before.revision
+                    ? '\x1b[32mintact\x1b[0m (rev ' + f.main.after.revision + ')'
+                    : 'rev ' + f.main.before.revision + ' -> ' + f.main.after.revision + ' (other activity)'));
+            }
+            status.push('  Cleanup: ' + (f.cleaned ? '\x1b[32mtest database purged\x1b[0m' : '\x1b[31mFAILED ' + clip(f.cleanupError || '', 30) + '\x1b[0m'));
+        } else if (S.done) {
+            status.push('\x1b[31m  ' + clip(S.err || 'The test process ended unexpectedly', 52) + '\x1b[0m');
+        } else if (S.cleanup) {
+            status.push('  \x1b[33mCleaning up: ' + clip(S.cleanup, 36) + '\x1b[0m');
+        } else if (S.stopping) {
+            status.push('  \x1b[33mStopping...\x1b[0m');
+        } else {
+            status.push('  \x1b[32m● running\x1b[0m');
+        }
+        const box = drawBox('Database throughput test · ' + clip(eng.type, 12), [head, live, rows, status]);
+        const hint = S.done ? ' ' + dbG('press any key') : ' ' + dbK('q') + dbG('/') + dbK('Esc') + dbG(' stop and clean up');
+        process.stdout.write('\x1b[H' + (box + '\n' + hint).split('\n').map(l => l + '\x1b[K').join('\n') + '\n\x1b[J');
+    };
+
+    let buf = '';
+    child.stdout.on('data', d => {
+        buf += d;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, i);
+            buf = buf.slice(i + 1);
+            try {
+                const m = JSON.parse(line);
+                if (m.t === 'start') S.start = m;
+                else if (m.t === 'tick') S.tick = m;
+                else if (m.t === 'step') S.steps.push(m);
+                else if (m.t === 'cleanup') S.cleanup = m.state;
+                else if (m.t === 'final') S.final = m;
+            } catch (err) {}
+        }
+        draw();
+    });
+    child.stderr.on('data', d => { S.err = String(d).trim().split('\n').pop().slice(0, 200); });
+
+    let killTimer = null;
+    const requestStop = () => {
+        if (S.stopping || S.done) return;
+        S.stopping = true;
+        try { child.kill('SIGINT'); } catch (err) {}
+        killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (err) {} }, 60000);
+        draw();
+    };
+    const onKey = (str, key) => {
+        key = key || {};
+        if ((key.ctrl && key.name === 'c') || key.name === 'q' || key.name === 'escape') requestStop();
+    };
+    readline.emitKeypressEvents(process.stdin);
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.on('keypress', onKey);
+
+    console.clear();
+    draw();
+    const code = await new Promise(resolve => {
+        child.on('close', resolve);
+        child.on('error', err => { S.err = err.message; resolve(-1); });
+    });
+    process.stdin.removeListener('keypress', onKey);
+    if (killTimer) clearTimeout(killTimer);
+    S.done = true;
+    if (!S.final && !S.err) S.err = 'The test process ended unexpectedly (code ' + code + ')';
+    // safety net: a test process that was killed cannot clean up, so its copy is purged from here
+    const leftovers = tpCleanupStale();
+    if (leftovers && !S.final) S.err = (S.err ? S.err + ' · ' : '') + 'leftovers purged';
+    draw();
+    await readKey();
+    const f = S.final;
+    if (f && f.ok) setNotice('Throughput: healthy up to ' + f.healthyUsers + ' users, peak ' + Math.round(f.peak ? f.peak.opsPerSec : 0) + ' ops/s · test data purged');
+    else setNotice('Throughput test finished with problems: ' + clip((f && f.error) || S.err || 'cleanup failed', 60), false);
+}
+
+// The throughput test runs in its own process (see throughputWorkerMain); it never starts the server
+if (import.meta.url === `file://${process.argv[1]}` && process.argv.includes('--throughput-test')) {
+    process.exit(await throughputWorkerMain());
 }
 
 // Start the application
