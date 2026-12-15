@@ -1000,6 +1000,705 @@ const DB_SQLITE_CONNECTOR = {
     }
 };
 
+// ---------- Redis (in-memory engine) ----------
+// No npm package: a tiny RESP client over node:net.
+//  - every database lives in RAM (reads never touch the network) and is persisted in Redis hashes
+//    yandbox:docs (scope -> JSON) / yandbox:revs (scope -> revision) / yandbox:backups (gzip, base64)
+//  - writes are group committed: operations queued together share ONE stringify and ONE pipelined round trip
+//  - writes use a compare-and-set Lua script; when another process wrote first, our changes are re-applied on top
+//  - other processes are told about changes through pub/sub (no polling)
+const REDIS_REQUIRE = createRequire(import.meta.url);
+const REDIS_NET = REDIS_REQUIRE('node:net');
+const REDIS_ZLIB = REDIS_REQUIRE('node:zlib');
+const REDIS_DOCS = 'yandbox:docs';
+const REDIS_REVS = 'yandbox:revs';
+const REDIS_BAKS = 'yandbox:backups';
+const REDIS_CHANNEL = 'yandbox:events';
+const REDIS_CAS = [
+    "local cur = redis.call('HGET', KEYS[2], ARGV[1])",
+    "local rev = cur and tonumber(cur) or 0",
+    "if rev ~= tonumber(ARGV[2]) then return 0 end",
+    "redis.call('HSET', KEYS[1], ARGV[1], ARGV[4])",
+    "redis.call('HSET', KEYS[2], ARGV[1], ARGV[3])",
+    "redis.call('PUBLISH', ARGV[5], ARGV[1] .. '\\t' .. ARGV[3] .. '\\t' .. ARGV[6])",
+    "return 1"
+].join('\n');
+const REDIS_CAS_SHA = crypto.createHash('sha1').update(REDIS_CAS).digest('hex');
+
+function redisConf(options) {
+    const u = new URL(String((options && options.url) || 'redis://127.0.0.1:6379'));
+    const conf = {
+        username: decodeURIComponent(u.username || ''),
+        password: decodeURIComponent(u.password || ''),
+        db: Number((u.pathname || '').replace('/', '')) || 0
+    };
+    if (u.protocol === 'unix:') {
+        conf.path = u.pathname;
+        conf.db = Number(u.searchParams.get('db')) || 0;
+    } else {
+        conf.host = u.hostname || '127.0.0.1';
+        conf.port = Number(u.port) || 6379;
+    }
+    return conf;
+}
+
+function redisEncode(args) {
+    const parts = ['*' + args.length + '\r\n'];
+    for (const a of args) {
+        const s = String(a);
+        parts.push('$' + Buffer.byteLength(s) + '\r\n', s, '\r\n');
+    }
+    return parts.join('');
+}
+
+// Returns { v, pos } or { need } (absolute number of bytes the buffer must hold before it is worth parsing again)
+function redisParse(buf, pos) {
+    if (pos >= buf.length) return { need: pos + 1 };
+    const t = buf[pos];
+    const eol = buf.indexOf('\r\n', pos);
+    if (eol === -1) return { need: buf.length + 1 };
+    const line = buf.toString('utf8', pos + 1, eol);
+    const next = eol + 2;
+    if (t === 43) return { v: line, pos: next };
+    if (t === 45) return { v: new Error(line), pos: next, err: true };
+    if (t === 58) return { v: Number(line), pos: next };
+    if (t === 36) {
+        const len = Number(line);
+        if (len < 0) return { v: null, pos: next };
+        if (buf.length < next + len + 2) return { need: next + len + 2 };
+        return { v: buf.toString('utf8', next, next + len), pos: next + len + 2 };
+    }
+    if (t === 42) {
+        const n = Number(line);
+        if (n < 0) return { v: null, pos: next };
+        const arr = [];
+        let p = next;
+        for (let i = 0; i < n; i++) {
+            const r = redisParse(buf, p);
+            if (r.need) return r;
+            arr.push(r.v);
+            p = r.pos;
+        }
+        return { v: arr, pos: p };
+    }
+    throw new Error('Invalid Redis reply');
+}
+
+class RedisClient {
+    constructor(conf, extra) {
+        extra = extra || {};
+        this.conf = conf;
+        this.onMessage = extra.onMessage || null;
+        this.onUp = extra.onUp || null;
+        this.subscriber = !!extra.subscriber;
+        this.onReconnect = null;
+        this.sock = null;
+        this.queue = [];
+        this.chunks = [];
+        this.total = 0;
+        this.need = 0;
+        this.closed = false;
+        this.everUp = false;
+        this.retry = 250;
+        this.timer = null;
+    }
+
+    connect() {
+        return this._open().then(() => { this.everUp = true; });
+    }
+
+    _open() {
+        return new Promise((resolve, reject) => {
+            const c = this.conf;
+            const sock = REDIS_NET.createConnection(c.path ? { path: c.path } : { host: c.host, port: c.port });
+            let settled = false;
+            const fail = err => {
+                if (settled) return;
+                settled = true;
+                reject(err);
+            };
+            sock.setNoDelay(true);
+            sock.setKeepAlive(true, 10000);
+            sock.setTimeout(3000, () => sock.destroy(new Error('connection timeout')));
+            sock.once('connect', async () => {
+                sock.setTimeout(0);
+                this.sock = sock;
+                this.chunks = [];
+                this.total = 0;
+                this.need = 0;
+                try {
+                    if (c.password) await this.cmd(c.username ? ['AUTH', c.username, c.password] : ['AUTH', c.password]);
+                    if (c.db) await this.cmd(['SELECT', String(c.db)]);
+                    if (this.onUp) await this.onUp(this);
+                    settled = true;
+                    resolve();
+                } catch (err) {
+                    fail(err);
+                    sock.destroy();
+                }
+            });
+            sock.on('data', d => this._data(d));
+            sock.on('error', err => fail(err));
+            sock.on('close', () => {
+                if (this.sock === sock) this.sock = null;
+                this.queue.splice(0).forEach(q => q.reject(new Error('Redis connection lost')));
+                fail(new Error('Redis connection closed'));
+                if (!this.closed && this.everUp) this._reconnect();
+            });
+        });
+    }
+
+    _reconnect() {
+        if (this.timer || this.closed) return;
+        this.timer = setTimeout(() => {
+            this.timer = null;
+            this._open().then(() => {
+                this.retry = 250;
+                if (this.onReconnect) this.onReconnect();
+            }, () => {
+                this.retry = Math.min(this.retry * 2, 5000);
+                this._reconnect();
+            });
+        }, this.retry);
+    }
+
+    cmd(args) {
+        return new Promise((resolve, reject) => {
+            const s = this.sock;
+            if (!s || s.destroyed || !s.writable) return reject(new Error('Redis connection is down'));
+            this.queue.push({ resolve, reject });
+            s.write(redisEncode(args));
+        });
+    }
+
+    _data(d) {
+        this.chunks.push(d);
+        this.total += d.length;
+        if (this.total < this.need) return;
+        const buf = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.total);
+        let pos = 0;
+        this.need = 0;
+        while (pos < buf.length) {
+            let r;
+            try {
+                r = redisParse(buf, pos);
+            } catch (err) {
+                if (this.sock) this.sock.destroy();
+                return;
+            }
+            if (r.need) {
+                this.need = r.need - pos;
+                break;
+            }
+            pos = r.pos;
+            this._reply(r);
+        }
+        const rest = pos ? buf.subarray(pos) : buf;
+        this.chunks = rest.length ? [rest] : [];
+        this.total = rest.length;
+    }
+
+    _reply(r) {
+        const v = r.v;
+        if (this.subscriber && Array.isArray(v) && v[0] === 'message') {
+            if (this.onMessage) this.onMessage(v);
+            return;
+        }
+        const q = this.queue.shift();
+        if (!q) return;
+        if (r.err) q.reject(v);
+        else q.resolve(v);
+    }
+
+    close() {
+        this.closed = true;
+        if (this.timer) clearTimeout(this.timer);
+        this.timer = null;
+        try { if (this.sock) this.sock.destroy(); } catch (err) {}
+    }
+}
+
+function redisWhy(err) {
+    return err.message || err.code || (err.errors && err.errors[0] && err.errors[0].code) || 'error';
+}
+
+class RedisConn {
+    constructor(options) {
+        this.options = options || {};
+        this.conf = redisConf(this.options);
+        this.id = process.pid + '-' + crypto.randomBytes(4).toString('hex');
+        this.holders = new Map();
+        this.baks = new Map();
+        this.cmd = null;
+        this.sub = null;
+        this.closing = false;
+    }
+
+    describe() {
+        return this.conf.path || (this.conf.host + ':' + this.conf.port + (this.conf.db ? '/' + this.conf.db : ''));
+    }
+
+    async start() {
+        this.cmd = new RedisClient(this.conf);
+        this.sub = new RedisClient(this.conf, {
+            subscriber: true,
+            onMessage: m => this._event(m),
+            onUp: c => c.cmd(['SUBSCRIBE', REDIS_CHANNEL])
+        });
+        try {
+            await this.cmd.connect();
+            await this.sub.connect();
+            await this._hydrate();
+        } catch (err) {
+            this.cmd.close();
+            this.sub.close();
+            throw new Error('Redis is not reachable at ' + this.describe() + ' (' + redisWhy(err) + '). ' +
+                'Start it with "sudo systemctl start redis-server", or delete ' + DB_ENGINE_PATH + ' to go back to JSON.');
+        }
+        this.cmd.onReconnect = () => {
+            this._hydrate().then(() => this.holders.forEach(h => { if (h.dirty) this.kick(h); }), () => {});
+        };
+    }
+
+    holder(key) {
+        let h = this.holders.get(key);
+        if (!h) {
+            h = {
+                key, text: null, doc: null, rev: 0, normalize: null,
+                dirty: false, flushing: false, scheduled: false, batching: false, failed: false, gone: false,
+                pending: [], waiters: [], queue: []
+            };
+            this.holders.set(key, h);
+        }
+        return h;
+    }
+
+    _busy(h) {
+        return h.dirty || h.flushing || h.scheduled || h.batching || h.pending.length > 0 || h.queue.length > 0;
+    }
+
+    // Loads every document as text (parsed lazily, only when somebody opens it) and every backup
+    async _hydrate() {
+        const [docs, revs, baks] = await Promise.all([
+            this.cmd.cmd(['HGETALL', REDIS_DOCS]),
+            this.cmd.cmd(['HGETALL', REDIS_REVS]),
+            this.cmd.cmd(['HGETALL', REDIS_BAKS])
+        ]);
+        const revMap = new Map();
+        for (let i = 0; i + 1 < revs.length; i += 2) revMap.set(revs[i], Number(revs[i + 1]));
+        const seen = new Set();
+        for (let i = 0; i + 1 < docs.length; i += 2) {
+            const key = docs[i];
+            seen.add(key);
+            const h = this.holder(key);
+            if (this._busy(h)) continue;
+            if (h.text !== docs[i + 1]) {
+                h.text = docs[i + 1];
+                h.doc = null;
+            }
+            h.rev = revMap.get(key) || 0;
+        }
+        for (const h of this.holders.values()) {
+            if (!seen.has(h.key) && !this._busy(h) && h.text !== null) {
+                h.text = null;
+                h.doc = null;
+                h.rev = 0;
+            }
+        }
+        this.baks.clear();
+        for (let i = 0; i + 1 < baks.length; i += 2) this.baks.set(baks[i], baks[i + 1]);
+    }
+
+    // Another process changed a document
+    _event(m) {
+        const parts = String(m[2] || '').split('\t');
+        const key = parts[0];
+        const rev = Number(parts[1]);
+        if (parts[2] === this.id || !key) return;
+        const h = this.holder(key);
+        if (this._busy(h)) return;
+        if (rev < 0) {
+            h.text = null;
+            h.doc = null;
+            h.rev = 0;
+            return;
+        }
+        if (rev <= h.rev) return;
+        Promise.all([this.cmd.cmd(['HGET', REDIS_DOCS, key]), this.cmd.cmd(['HGET', REDIS_REVS, key])]).then(([text, r]) => {
+            const newRev = Number(r) || rev;
+            if (text === null || this._busy(h) || newRev <= h.rev) return;
+            h.text = text;
+            h.doc = null;
+            h.rev = newRev;
+        }, () => {});
+    }
+
+    kick(h) {
+        if (h.scheduled) return;
+        h.scheduled = true;
+        setImmediate(() => {
+            h.scheduled = false;
+            this.flush(h);
+        });
+    }
+
+    async flush(h) {
+        if (h.flushing || this.closing) return;
+        h.flushing = true;
+        h.failed = false;
+        const t0 = Date.now();
+        try {
+            while (h.dirty && !this.closing) {
+                h.dirty = false;
+                const ctx = { fns: h.pending };
+                h.pending = [];
+                const waiters = h.waiters;
+                h.waiters = [];
+                try {
+                    await this._push(h, ctx);
+                    waiters.forEach(w => w.ok());
+                } catch (err) {
+                    h.dirty = true;
+                    h.pending = ctx.fns.concat(h.pending);
+                    h.waiters = waiters.concat(h.waiters);
+                    if (Date.now() - t0 > 10000) {
+                        h.failed = true;
+                        const lost = new Error('Redis is not answering - the change is kept in memory and will be saved when it is back');
+                        h.waiters.splice(0).forEach(w => w.fail(lost));
+                        break;
+                    }
+                    await new Promise(r => setTimeout(r, 250));
+                }
+            }
+        } finally {
+            h.flushing = false;
+        }
+    }
+
+    async _cas(key, expected, rev, text) {
+        const args = [REDIS_CAS_SHA, '2', REDIS_DOCS, REDIS_REVS, key, String(expected), String(rev), text, REDIS_CHANNEL, this.id];
+        try {
+            return (await this.cmd.cmd(['EVALSHA'].concat(args))) === 1;
+        } catch (err) {
+            if (!/NOSCRIPT/.test(err.message)) throw err;
+            return (await this.cmd.cmd(['EVAL', REDIS_CAS].concat(args.slice(1)))) === 1;
+        }
+    }
+
+    async _push(h, ctx) {
+        const c = this.cmd;
+        for (let attempt = 0; attempt < 12; attempt++) {
+            if (h.text === null) {
+                if (h.gone) {
+                    await Promise.all([
+                        c.cmd(['HDEL', REDIS_DOCS, h.key]),
+                        c.cmd(['HDEL', REDIS_REVS, h.key]),
+                        c.cmd(['PUBLISH', REDIS_CHANNEL, h.key + '\t-1\t' + this.id])
+                    ]);
+                    h.gone = false;
+                    h.rev = 0;
+                }
+                return;
+            }
+            const rev = h.doc.meta.revision;
+            if (await this._cas(h.key, h.rev, rev, h.text)) {
+                h.rev = rev;
+                return;
+            }
+            // another process wrote first: take its document and re-apply our changes on top of it
+            const remote = await c.cmd(['HGET', REDIS_DOCS, h.key]);
+            if (remote === null) {
+                h.rev = 0;
+                continue;
+            }
+            const base = h.normalize(JSON.parse(remote));
+            h.rev = base.meta.revision || 0;
+            for (const fn of ctx.fns.concat(h.pending)) {
+                try { fn(base); } catch (err) {}
+            }
+            ctx.fns = [];
+            h.pending = [];
+            base.meta.revision = h.rev + 1;
+            base.meta.updatedAt = new Date().toISOString();
+            h.doc = base;
+            h.text = JSON.stringify(base);
+        }
+        throw new Error('Redis: too many write conflicts on ' + h.key);
+    }
+
+    putBackup(key, name, text) {
+        const field = key + '|' + name;
+        const gz = REDIS_ZLIB.gzipSync(text, { level: 1 }).toString('base64');
+        this.baks.set(field, gz);
+        this.cmd.cmd(['HSET', REDIS_BAKS, field, gz]).catch(() => {});
+    }
+
+    backupNames(key) {
+        const prefix = key + '|';
+        return [...this.baks.keys()].filter(f => f.startsWith(prefix)).map(f => f.slice(prefix.length));
+    }
+
+    getBackup(key, name) {
+        const gz = this.baks.get(key + '|' + name);
+        if (!gz) throw new Error('Backup not found');
+        return REDIS_ZLIB.gunzipSync(Buffer.from(gz, 'base64')).toString('utf8');
+    }
+
+    dropBackup(key, name) {
+        const field = key + '|' + name;
+        this.baks.delete(field);
+        this.cmd.cmd(['HDEL', REDIS_BAKS, field]).catch(() => {});
+    }
+
+    open(scope, opts) {
+        return new RedisStore(this, scope, opts);
+    }
+
+    listUserDbs() {
+        const out = [];
+        for (const h of this.holders.values()) {
+            if (h.text === null || !h.key.startsWith('user:')) continue;
+            const parts = h.key.split(':');
+            out.push({ userId: parts[1], name: parts[2] });
+        }
+        return out;
+    }
+
+    async close() {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && [...this.holders.values()].some(h => (h.dirty || h.flushing) && !h.failed)) {
+            await new Promise(r => setTimeout(r, 5));
+        }
+        this.closing = true;
+        this.cmd.close();
+        this.sub.close();
+    }
+}
+
+// Thin view over the shared in-memory holder of ONE document (several handles may open the same one)
+class RedisStore extends DbDocStore {
+    constructor(conn, scope, opts) {
+        super(scope, opts);
+        this.conn = conn;
+        this.h = conn.holder(this.key);
+        if (!this.h.normalize) this.h.normalize = this.normalize;
+    }
+
+    _doc() {
+        const h = this.h;
+        if (h.doc) return h.doc;
+        if (h.text === null) return null;
+        h.doc = this.normalize(JSON.parse(h.text));
+        return h.doc;
+    }
+
+    readDoc() { return this._doc(); }
+    writeDoc(doc) { this._set(doc); }
+
+    deleteDoc() {
+        const h = this.h;
+        h.doc = null;
+        h.text = null;
+        h.pending = [];
+        h.dirty = true;
+        h.gone = true;
+        this.conn.kick(h);
+    }
+
+    _set(doc) {
+        const h = this.h;
+        doc.meta.revision = Math.max(doc.meta.revision || 0, h.rev) + 1;
+        doc.meta.updatedAt = new Date().toISOString();
+        h.doc = doc;
+        h.text = JSON.stringify(doc);
+        h.pending = [];
+        h.dirty = true;
+        h.gone = false;
+        this.conn.kick(h);
+    }
+
+    _save(data) {
+        try { this._autoBackup(); } catch (err) {}
+        this._set(data);
+    }
+
+    load() {
+        const doc = this._doc();
+        if (doc) {
+            DB_STATS.hits++;
+            return doc;
+        }
+        const fresh = this.normalize(this.init());
+        this._save(fresh);
+        return fresh;
+    }
+
+    exists() { return this.h.text !== null; }
+    sizeDoc() { return this.h.text === null ? 0 : this.h.text.length; }
+
+    saveBackup(name, text) { this.conn.putBackup(this.key, name, text); }
+    listBackupNames() { return this.conn.backupNames(this.key); }
+    readBackup(name) { return this.conn.getBackup(this.key, name); }
+    dropBackup(name) { this.conn.dropBackup(this.key, name); }
+
+    backup(label) {
+        const h = this.h;
+        if (h.text === null) return null;
+        const name = this.base + '.' + new Date().toISOString().replace(/[:.]/g, '-') + '.' + label + '.json';
+        this.saveBackup(name, h.text);
+        return name;
+    }
+
+    // Applies the operations in memory. Returns true when something changed (and must be persisted)
+    _apply(ops) {
+        const started = Date.now();
+        const h = this.h;
+        let doc = this.load();
+        try { this._autoBackup(); } catch (err) {}
+        const done = [];
+        for (const op of ops) {
+            try {
+                op.result = op.fn(doc);
+                done.push(op);
+            } catch (err) {
+                // discard the partial changes of the failed operation and replay the good ones
+                op.error = err;
+                doc = h.doc = this.normalize(JSON.parse(h.text));
+                for (const d of done) d.result = d.fn(doc);
+            }
+        }
+        const changed = done.filter(d => d.result !== DB_SKIP);
+        if (changed.length) {
+            doc.meta.revision = (doc.meta.revision || 0) + 1;
+            doc.meta.updatedAt = new Date().toISOString();
+            h.text = JSON.stringify(doc);
+            h.dirty = true;
+            changed.forEach(d => h.pending.push(d.fn));
+            this.conn.kick(h);
+            DB_STATS.commits++;
+            DB_STATS.ops += done.length;
+            DB_STATS.ms.push(Date.now() - started);
+            if (DB_STATS.ms.length > 40) DB_STATS.ms.shift();
+        }
+        return changed.length > 0;
+    }
+
+    // Synchronous: written to Redis right behind (cannot wait for the network)
+    txSync(fn) {
+        const op = { fn };
+        this._apply([op]);
+        if (op.error) throw op.error;
+        return op.result;
+    }
+
+    // Group commit: everything queued in the same moment shares one stringify and one Redis round trip.
+    // The promise resolves when Redis has acknowledged the write.
+    tx(fn) {
+        return new Promise((resolve, reject) => {
+            const h = this.h;
+            h.queue.push({ fn, resolve, reject });
+            if (!h.batching) {
+                h.batching = true;
+                setImmediate(() => this._runBatch());
+            }
+        });
+    }
+
+    _runBatch() {
+        const h = this.h;
+        h.batching = false;
+        const ops = h.queue.splice(0);
+        if (!ops.length) return;
+        let committed = false;
+        try {
+            committed = this._apply(ops);
+        } catch (err) {
+            ops.forEach(op => op.reject(err));
+            return;
+        }
+        for (const op of ops) {
+            if (op.error) op.reject(op.error);
+            else if (committed && op.result !== DB_SKIP) h.waiters.push({ ok: () => op.resolve(op.result), fail: e => op.reject(e) });
+            else op.resolve(op.result);
+        }
+    }
+
+    async idle() {
+        const h = this.h;
+        while ((h.dirty || h.flushing || h.scheduled || h.batching || h.queue.length) && !h.failed) {
+            await new Promise(r => setTimeout(r, 1));
+        }
+    }
+}
+
+// ---------- Redis: installation check / manual install (Ubuntu / Debian) ----------
+async function dbRedisCheck(options) {
+    const sh = cmd => REDIS_REQUIRE('node:child_process').spawnSync('sh', ['-c', cmd], { encoding: 'utf8', timeout: 8000 });
+    const out = { installed: false, running: false, version: '', apt: false };
+    try {
+        const which = sh('command -v redis-server');
+        out.installed = which.status === 0 && !!String(which.stdout || '').trim();
+        if (out.installed) {
+            const m = /v=([0-9][0-9.]*)/.exec(String(sh('redis-server --version').stdout || ''));
+            out.version = m ? m[1] : '';
+        }
+    } catch (err) {}
+    try {
+        out.apt = /^(ID|ID_LIKE)=.*(ubuntu|debian)/mi.test(readFileSync('/etc/os-release', 'utf8'));
+    } catch (err) {}
+    const client = new RedisClient(redisConf(options || {}));
+    try {
+        await Promise.race([client.connect(), new Promise((resolve, reject) => setTimeout(() => reject(new Error('timeout')), 1500).unref())]);
+        out.running = (await client.cmd(['PING'])) === 'PONG';
+    } catch (err) {
+    } finally {
+        client.close();
+    }
+    return out;
+}
+
+// Runs one command in the terminal (sudo unless we are root); the user sees the output and types the sudo password
+function dbRedisRun(args) {
+    return new Promise(resolve => {
+        const root = typeof process.getuid === 'function' && process.getuid() === 0;
+        const p = spawn(root ? args[0] : 'sudo', root ? args.slice(1) : args, { stdio: 'inherit' });
+        p.on('error', () => resolve(-1));
+        p.on('close', code => resolve(code));
+    });
+}
+
+async function dbRedisInstall() {
+    try { process.stdin.setRawMode(false); } catch (err) {}
+    try { process.stdin.pause(); } catch (err) {}
+    console.log('\n\x1b[36mInstalling Redis (apt-get install redis-server)...\x1b[0m\n');
+    await dbRedisRun(['apt-get', 'update']);
+    const code = await dbRedisRun(['apt-get', 'install', '-y', 'redis-server']);
+    if (code === 0) await dbRedisRun(['systemctl', 'enable', '--now', 'redis-server']);
+    await new Promise(r => setTimeout(r, 1000));
+    return code === 0;
+}
+
+async function dbRedisStart() {
+    try { process.stdin.setRawMode(false); } catch (err) {}
+    try { process.stdin.pause(); } catch (err) {}
+    const code = await dbRedisRun(['systemctl', 'start', 'redis-server']);
+    await new Promise(r => setTimeout(r, 1000));
+    return code === 0;
+}
+
+const DB_REDIS_CONNECTOR = {
+    type: 'redis',
+    label: 'Redis',
+    fields: [{ name: 'url', label: 'Redis URL', default: 'redis://127.0.0.1:6379' }],
+    connect(options, kit) {
+        const conn = new RedisConn(options);
+        return conn.start().then(() => conn);
+    },
+    check: dbRedisCheck,
+    install: dbRedisInstall,
+    start: dbRedisStart
+};
+
 const DB_TOOLKIT = { DbStore, DbDocStore, JsonDb, DB_SKIP, dbScopeKey };
 const DB_ENGINE_PATH = path.join(GLOBAL_DIR, 'db-engine.json');
 
@@ -1194,6 +1893,7 @@ const DB = {
 
 DB.register(DB_JSON_CONNECTOR);
 DB.register(DB_SQLITE_CONNECTOR);
+DB.register(DB_REDIS_CONNECTOR);
 
 function isPlainObject(v) {
     return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -5539,8 +6239,20 @@ async function dbmCheck() {
 // Engine screen: shows the active engine and migrates EVERY database to another one
 async function dbmEngine() {
     const active = DB.stats();
+    console.clear();
+    console.log(' \x1b[90mChecking database engines...\x1b[0m');
+    const status = {};
+    for (const c of DB.listConnectors()) {
+        if (typeof c.check === 'function') {
+            try { status[c.type] = await c.check(c.type === active.type && DB.active ? DB.active.options : {}); } catch (err) {}
+        }
+    }
+    const statusText = c => {
+        const s = status[c.type];
+        return s ? '  ' + (s.running ? '✔ running' : s.installed ? '✔ installed, stopped' : '✖ not installed') : '';
+    };
     const items = DB.listConnectors().map(c => ({
-        label: (c.type === active.type ? '● ' : '○ ') + clip(c.label || c.type, 28) + '  [' + c.type + ']',
+        label: (c.type === active.type ? '● ' : '○ ') + clip(c.label || c.type, 18) + ' [' + c.type + ']' + statusText(c),
         value: c
     }));
     const pick = await selectItem({
