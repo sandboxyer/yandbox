@@ -1246,7 +1246,10 @@ const AUTH_WIDGET_JS = `
       lb.textContent = 'Logout';
       lb.addEventListener('click', function(e){
         e.stopPropagation();
-        function done(){ location.reload(); }
+        function done(){
+          try { localStorage.removeItem('chatHistory'); } catch(err) {}
+          try { window.top.location.reload(); } catch(err) { location.reload(); }
+        }
         post('/api/auth/logout').then(done, done);
       });
       profPop.appendChild(lb);
@@ -1353,7 +1356,10 @@ const AUTH_WIDGET_JS = `
     err.textContent = '';
     go.className = 'yb-go busy';
     post('/api/auth/' + mode, body).then(function(d){
-      if (d.__ok && d.success) location.reload();
+      if (d.__ok && d.success) {
+        try { localStorage.removeItem('chatHistory'); } catch(err) {}
+        try { window.top.location.reload(); } catch(err) { location.reload(); }
+      }
       else fail(d.error || 'Something went wrong');
     }, function(){ fail('Server unreachable'); });
   }
@@ -2099,9 +2105,19 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 return;
             }
 
-            // Chat endpoint
+            // Chat endpoint (isolation: only generate into a draft of the logged user's account)
             if (pathname === '/chat' && req.method === 'POST') {
-                this.handleChatMessage(req, res);
+                const chatUser = getSessionUser(req);
+                const chatCompany = chatUser ? findCompanyByOwner(chatUser.id) : null;
+                const chatDraft = path.basename(process.cwd());
+                if (chatCompany && draftOwnedByCompany(chatDraft, chatCompany)) {
+                    this.handleChatMessage(req, res);
+                } else {
+                    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                    res.write(`data: ${JSON.stringify({ type: 'token', token: '⚠️ Create or select a draft of your account first.' })}\n\n`);
+                    res.write('data: {"type":"end"}\n\n');
+                    res.end();
+                }
                 return;
             }
 
@@ -2563,14 +2579,30 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 }
                 return;
             } else {
-                // main.html is served from the database (the last stored HTML of this draft)
+                // main.html is served from the database (the last stored HTML of this draft).
+                // Isolation: the response always belongs to the logged user's account.
+                //  - Logged out / no company: empty page.
+                //  - Server's active draft (cwd) belongs to the logged user: serve it (current behavior).
+                //  - Otherwise (e.g. account switch in the same browser, cwd still points at the
+                //    previous account's draft): serve the logged user's OWN first draft of their
+                //    first project, or an empty page if they have none. Never another account's page.
                 if (pathname === '/main.html') {
-                    const dbHtml = getPageHtml(path.basename(process.cwd()));
-                    if (dbHtml !== null) {
-                        res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
-                        res.end(dbHtml);
+                    const EMPTY_PAGE = '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Blank Page</title></head><body></body></html>';
+                    res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+                    const u = getSessionUser(req);
+                    const company = u ? findCompanyByOwner(u.id) : null;
+                    if (!company) { res.end(EMPTY_PAGE); return; }
+                    const activeDraft = path.basename(process.cwd());
+                    if (draftOwnedByCompany(activeDraft, company)) {
+                        const dbHtml = getPageHtml(activeDraft);
+                        res.end(dbHtml !== null ? dbHtml : EMPTY_PAGE);
                         return;
                     }
+                    const firstDraft = userFirstDraft(company, u);
+                    if (!firstDraft) { res.end(EMPTY_PAGE); return; }
+                    const dbHtml = getPageHtml(firstDraft);
+                    res.end(dbHtml !== null ? dbHtml : EMPTY_PAGE);
+                    return;
                 }
                 const filePath = path.join(process.cwd(), pathname);
                 if (existsSync(filePath)) {
@@ -3808,6 +3840,44 @@ function draftOwnedByCompany(draftId, company) {
     } catch (err) {
         return false;
     }
+}
+
+// First draft (instance folder) of the user's first project, in their saved order.
+// Used to show a freshly logged user THEIR first page when the server's active
+// draft belongs to another account (account switch in the same browser).
+function userFirstDraft(company, user) {
+    if (!company || !Array.isArray(company.projects) || !company.projects.length) return null;
+    const firstProject = company.projects[0];
+    if (!firstProject) return null;
+    let draftProject = {};
+    try {
+        draftProject = (mainDb.load().data && mainDb.load().data.draftProject) || {};
+    } catch (err) { return null; }
+    const drafts = [];
+    Object.keys(draftProject).forEach(id => {
+        if (draftProject[id] === firstProject.id && existsSync(instanceDir(id))) drafts.push(id);
+    });
+    if (!drafts.length) return null;
+    let rank = null;
+    if (user) {
+        try {
+            const rec = userIndex().byId.get(user.id);
+            if (rec && Array.isArray(rec.draftOrder) && rec.draftOrder.length) {
+                rank = {};
+                rec.draftOrder.forEach((n, i) => { rank[n] = i; });
+            }
+        } catch (err) {}
+    }
+    if (rank) {
+        drafts.sort((a, b) => {
+            const ra = rank[a] === undefined ? Number.MAX_SAFE_INTEGER : rank[a];
+            const rb = rank[b] === undefined ? Number.MAX_SAFE_INTEGER : rank[b];
+            return ra - rb;
+        });
+    } else {
+        drafts.sort((a, b) => draftLabel(a).localeCompare(draftLabel(b)));
+    }
+    return drafts[0];
 }
 
 // Names cannot repeat among the pages of ONE project (other projects are free to use them)
