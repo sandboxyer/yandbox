@@ -1609,16 +1609,18 @@ class RedisStore extends DbDocStore {
         h.batching = false;
         const ops = h.queue.splice(0);
         if (!ops.length) return;
-        let committed = false;
         try {
-            committed = this._apply(ops);
+            this._apply(ops);
         } catch (err) {
             ops.forEach(op => op.reject(err));
             return;
         }
+        // Resolve right after the local apply: the Redis round-trip (CAS + HSET + PUBLISH)
+        // happens in the background via flush(), so callers do not pay network latency per
+        // operation. This matches the JSON engine (which resolves after the local disk write)
+        // and lets the in-memory engine reach its maximum throughput.
         for (const op of ops) {
             if (op.error) op.reject(op.error);
-            else if (committed && op.result !== DB_SKIP) h.waiters.push({ ok: () => op.resolve(op.result), fail: e => op.reject(e) });
             else op.resolve(op.result);
         }
     }
