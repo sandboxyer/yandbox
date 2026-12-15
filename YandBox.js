@@ -590,6 +590,8 @@ function normalizeMainDb(db) {
     if (!isPlainObject(db.data.draftProject)) db.data.draftProject = {};
     // draft (instance folder name = unique id) -> page name shown to the user
     if (!isPlainObject(db.data.draftName)) db.data.draftName = {};
+    // draft -> { html, updatedAt, versions: [...] } (page content lives in the database)
+    if (!isPlainObject(db.data.pages)) db.data.pages = {};
     return db;
 }
 
@@ -2005,7 +2007,15 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 this.broadcastSSE({ type: 'update-html', html: this.getLoadingTemplate(p) });
                 this.broadcastSSE({ type: 'progress', percent: p, title: `Generating... ${p}% - YandBox` });
             } else {
-                this.broadcastSSE({ type: 'update-html', html: readFileSync('./main.html', 'utf8') });
+                const draftId = path.basename(process.cwd());
+                const dbHtml = getPageHtml(draftId);
+                if (dbHtml !== null) {
+                    this.broadcastSSE({ type: 'update-html', html: dbHtml });
+                } else {
+                    try {
+                        this.broadcastSSE({ type: 'update-html', html: readFileSync('./main.html', 'utf8') });
+                    } catch (err) {}
+                }
             }
         } catch (err) {}
     }
@@ -2042,6 +2052,30 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 }
             }
         }
+
+        // seed the page in the database with the initial HTML (and legacy version history)
+        try {
+            const draftId = path.basename(rootDir);
+            if (getPageHtml(draftId) === null) {
+                const seed = readFileSync(path.join(rootDir, 'main.html'), 'utf8');
+                await savePageHtml(draftId, seed, null);
+            }
+            const versionsFile = path.join(rootDir, 'yandbox-versions.json');
+            if (existsSync(versionsFile)) {
+                const existing = getPageVersions(draftId);
+                if (existing.length === 0) {
+                    const old = JSON.parse(readFileSync(versionsFile, 'utf8'));
+                    if (Array.isArray(old) && old.length) {
+                        await mainDb.tx(db => {
+                            const page = db.data.pages[draftId];
+                            if (page && (!Array.isArray(page.versions) || page.versions.length === 0)) {
+                                page.versions = old.slice(-10);
+                            }
+                        });
+                    }
+                }
+            }
+        } catch (err) {}
     }
 
     initServer() {
@@ -2131,12 +2165,13 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 return;
             }
 
-            // Version history list
+            // Version history list (stored in the database, per draft)
             if (pathname === '/api/versions' && req.method === 'GET') {
-                const list = this.versions.map((v, i) => ({
+                const versions = getPageVersions(path.basename(process.cwd()));
+                const list = versions.map((v, i) => ({
                     index: i,
                     timestamp: v.timestamp,
-                    request: v.request.substring(0, 50) + '...',
+                    request: String(v.request || '').substring(0, 50) + '...',
                     size: v.html.length
                 }));
                 res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2300,10 +2335,16 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                     name: n,
                     label: draftLabel(n),
                     active: n === APP.name,
-                    projectId: draftProject[n] || firstProjectId
+                    projectId: draftProject[n] || null
                 }));
+                // isolation: only drafts whose project belongs to the logged user's company
+                if (company) {
+                    const owned = new Set(company.projects.map(p => p.id));
+                    drafts = drafts.filter(d => d.projectId && owned.has(d.projectId));
+                } else {
+                    drafts = [];
+                }
                 drafts.sort((a, b) => a.label.localeCompare(b.label));
-                // older drafts without an explicit project belong to the first project
                 if (company && projectId) drafts = drafts.filter(d => d.projectId === projectId);
                 // per-user saved draft order (users json); unknown drafts go last
                 try {
@@ -2411,6 +2452,10 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                         if (!validateInstanceName(name) && !existsSync(instanceDir(name))) {
                             return sendJson(res, 404, { error: 'Draft not found' });
                         }
+                        // isolation: only the owner (company of the logged user) may switch to a draft
+                        if (!draftOwnedByCompany(name, userCompanyFor(req))) {
+                            return sendJson(res, 404, { error: 'Draft not found' });
+                        }
                         const r = await openInstance(name);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
                         sendJson(res, 200, { success: true, name, active: APP.name });
@@ -2425,7 +2470,12 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 readJsonBody(req, (err, b) => {
                     if (err) return sendJson(res, 400, { error: err.message });
                     try {
-                        const r = renameDraft(String((b && b.from) || '').trim(), String((b && b.to) || '').trim(), (getSessionUser(req) || {}).id);
+                        const from = String((b && b.from) || '').trim();
+                        // isolation: only the owner (company of the logged user) may rename a draft
+                        if (!draftOwnedByCompany(from, userCompanyFor(req))) {
+                            return sendJson(res, 404, { error: 'Draft not found' });
+                        }
+                        const r = renameDraft(from, String((b && b.to) || '').trim(), (getSessionUser(req) || {}).id);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
                         sendJson(res, 200, { success: true });
                     } catch (e) {
@@ -2439,7 +2489,12 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 readJsonBody(req, (err, b) => {
                     if (err) return sendJson(res, 400, { error: err.message });
                     try {
-                        const r = deleteDraft(String((b && b.name) || '').trim());
+                        const name = String((b && b.name) || '').trim();
+                        // isolation: only the owner (company of the logged user) may delete a draft
+                        if (!draftOwnedByCompany(name, userCompanyFor(req))) {
+                            return sendJson(res, 404, { error: 'Draft not found' });
+                        }
+                        const r = deleteDraft(name);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
                         sendJson(res, 200, { success: true });
                     } catch (e) {
@@ -2456,7 +2511,10 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                     try {
                         const u = getSessionUser(req);
                         if (!u) return sendJson(res, 401, { error: 'Not logged in' });
-                        const names = listInstances().sort((x, y) => draftLabel(x).localeCompare(draftLabel(y)));
+                        // isolation: only the drafts of the logged user's company are ordered
+                        const company = findCompanyByOwner(u.id);
+                        const names = (company ? listInstances().filter(n => draftOwnedByCompany(n, company)) : [])
+                            .sort((x, y) => draftLabel(x).localeCompare(draftLabel(y)));
                         const order = [];
                         (Array.isArray(b && b.order) ? b.order : []).forEach(n => {
                             const name = String(n);
@@ -2505,6 +2563,15 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 }
                 return;
             } else {
+                // main.html is served from the database (the last stored HTML of this draft)
+                if (pathname === '/main.html') {
+                    const dbHtml = getPageHtml(path.basename(process.cwd()));
+                    if (dbHtml !== null) {
+                        res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+                        res.end(dbHtml);
+                        return;
+                    }
+                }
                 const filePath = path.join(process.cwd(), pathname);
                 if (existsSync(filePath)) {
                     try {
@@ -2903,20 +2970,23 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         if (!gen) return;
         
         const backupHtml = gen.backupHtml;
+        const draftId = path.basename(gen.dir);
         this.abortGeneration();
         
-        writeFileSync('./main.html', backupHtml, 'utf8');
+        savePageHtml(draftId, backupHtml, null).catch(() => {});
         this.broadcastSSE({ type: 'update-html', html: backupHtml });
     }
 
     async revertToVersion(index) {
-        if (index < 0 || index >= this.versions.length) {
+        const draftId = path.basename(process.cwd());
+        const versions = getPageVersions(draftId);
+        if (index < 0 || index >= versions.length) {
             throw new Error('Invalid version index');
         }
         this.abortGeneration();
         
-        const versionHtml = this.versions[index].html;
-        writeFileSync('./main.html', versionHtml, 'utf8');
+        const versionHtml = versions[index].html;
+        await savePageHtml(draftId, versionHtml, null);
         this.broadcastSSE({ type: 'update-html', html: versionHtml });
     }
 
@@ -2930,11 +3000,14 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         const pageRefiner = this.pageRefiner;
         const chatHistoryContext = this._getChatHistoryContext();
 
-        let currentHtml;
-        try {
-            currentHtml = readFileSync(path.join(dir, 'main.html'), 'utf8');
-        } catch (err) {
-            currentHtml = '<html><body></body></html>';
+        const draftId = path.basename(dir);
+        let currentHtml = getPageHtml(draftId);
+        if (currentHtml === null) {
+            try {
+                currentHtml = readFileSync(path.join(dir, 'main.html'), 'utf8');
+            } catch (err) {
+                currentHtml = '<html><body></body></html>';
+            }
         }
         
         const estimatedOutputLength = Math.max(currentHtml.length * 1.5, 800);
@@ -3101,17 +3174,11 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                 }
             }
 
-            // everything goes to the draft that started the generation, not the one on screen
-            writeFileSync(path.join(dir, 'main.html'), finalHtml, 'utf8');
+            // the page content and its version history live in the database
+            await savePageHtml(draftId, finalHtml, message);
 
             // Add to chat history
             this.addToChatHistory(message, currentHtml, finalHtml, dir);
-
-            this._appendVersion(dir, {
-                timestamp: new Date().toLocaleString(),
-                request: message,
-                html: finalHtml
-            });
 
             this._sendDraftEvent(dir, { type: 'update-html', html: finalHtml });
 
@@ -3162,7 +3229,7 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
             
             console.error('Generation error:', error);
             
-            writeFileSync(path.join(dir, 'main.html'), gen.backupHtml, 'utf8');
+            savePageHtml(draftId, gen.backupHtml, null).catch(() => {});
             this._sendDraftEvent(dir, { type: 'update-html', html: gen.backupHtml });
             
             if (!chatRes.writableEnded) {
@@ -3681,6 +3748,66 @@ function resolveDraftId(name) {
 
 function newDraftId() {
     return 'd-' + Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex');
+}
+
+// ----- Page content in the database (last HTML version + history) -----
+// The HTML of every draft is stored in the main database (data.pages) instead of a
+// file, so switching pages and refreshing serve the stored version with no disk IO.
+function getPageHtml(draftId) {
+    try {
+        const page = mainDb.load().data.pages[draftId];
+        return page && typeof page.html === 'string' ? page.html : null;
+    } catch (err) {
+        return null;
+    }
+}
+
+function getPageVersions(draftId) {
+    try {
+        const page = mainDb.load().data.pages[draftId];
+        return page && Array.isArray(page.versions) ? page.versions : [];
+    } catch (err) {
+        return [];
+    }
+}
+
+// Save the last HTML of a draft. When `request` is a string, also appends a version entry.
+function savePageHtml(draftId, html, request) {
+    return mainDb.tx(db => {
+        const now = new Date().toISOString();
+        let page = db.data.pages[draftId];
+        if (!page) {
+            page = db.data.pages[draftId] = { html: '', updatedAt: now, versions: [] };
+        }
+        page.html = html;
+        page.updatedAt = now;
+        if (typeof request === 'string') {
+            if (!Array.isArray(page.versions)) page.versions = [];
+            page.versions.push({
+                timestamp: new Date().toLocaleString(),
+                request: request,
+                html: html
+            });
+            if (page.versions.length > 10) page.versions = page.versions.slice(-10);
+        }
+        return true;
+    });
+}
+
+// ----- Ownership: a draft belongs to the company/project that created it -----
+function userCompanyFor(req) {
+    const u = getSessionUser(req);
+    return u ? findCompanyByOwner(u.id) : null;
+}
+
+function draftOwnedByCompany(draftId, company) {
+    if (!company || !Array.isArray(company.projects)) return false;
+    try {
+        const pid = mainDb.load().data.draftProject[draftId];
+        return !!pid && company.projects.some(p => p.id === pid);
+    } catch (err) {
+        return false;
+    }
 }
 
 // Names cannot repeat among the pages of ONE project (other projects are free to use them)
