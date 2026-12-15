@@ -2332,11 +2332,18 @@ const TAB_SCRIPT = '<script>' + `
 })();
 ` + '<\/script>';
 
+// Y. logo used as the favicon of every page served by YandBox
+const FAVICON_SVG = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>" +
+    "<rect width='64' height='64' rx='14' fill='#1769ff'/>" +
+    "<path d='M14 14 L28 34 M42 14 L28 34 M28 34 L28 52' stroke='#ffffff' stroke-width='9' stroke-linecap='round' stroke-linejoin='round' fill='none'/>" +
+    "<circle cx='51' cy='50' r='5' fill='#ffffff'/></svg>";
+const FAVICON_LINK = '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,' + encodeURIComponent(FAVICON_SVG) + '">';
+
 function injectTabScript(html) {
     const m = /<head[^>]*>/i.exec(html);
-    if (!m) return TAB_SCRIPT + html;
+    if (!m) return FAVICON_LINK + TAB_SCRIPT + html;
     const at = m.index + m[0].length;
-    return html.slice(0, at) + TAB_SCRIPT + html.slice(at);
+    return html.slice(0, at) + FAVICON_LINK + TAB_SCRIPT + html.slice(at);
 }
 
 // Draft shown to the session of this request (always a draft of the logged user's company), or null
@@ -3685,6 +3692,13 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             if (req.method === 'OPTIONS') {
                 res.writeHead(204);
                 res.end();
+                return;
+            }
+
+            // Favicon (Y. logo)
+            if (pathname === '/favicon.ico' || pathname === '/favicon.svg') {
+                res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' });
+                res.end(FAVICON_SVG);
                 return;
             }
 
