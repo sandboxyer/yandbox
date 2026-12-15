@@ -2278,6 +2278,16 @@ const TAB_SCRIPT = '<script>' + `
   if (!id) id = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
   var nativeFetch = window.fetch;
+
+  // Logged out: the chat widget frame is the full-screen login. The widget's own resize handler would
+  // shrink the frame back to the icon size (resize loop = blinking), so while logged out the resize
+  // is handled here (this script runs first, so it wins in every browser).
+  window.addEventListener('resize', function(e) {
+    if (window !== window.top && window.__YB_USER === null) {
+      e.stopImmediatePropagation();
+      if (window.__ybPlaceSoon) window.__ybPlaceSoon();
+    }
+  }, true);
   window.fetch = function(u, o) {
     o = o || {};
     try {
@@ -2339,11 +2349,15 @@ const FAVICON_SVG = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'
     "<circle cx='51' cy='50' r='5' fill='#ffffff'/></svg>";
 const FAVICON_LINK = '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,' + encodeURIComponent(FAVICON_SVG) + '">';
 
+// Without a viewport meta, smartphones draw the page as a 980px desktop layout (tiny, "cropped" login)
+const VIEWPORT_META = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">';
+
 function injectTabScript(html) {
+    const meta = /<meta[^>]+name=["']?viewport/i.test(html) ? '' : VIEWPORT_META;
     const m = /<head[^>]*>/i.exec(html);
-    if (!m) return FAVICON_LINK + TAB_SCRIPT + html;
+    if (!m) return meta + FAVICON_LINK + TAB_SCRIPT + html;
     const at = m.index + m[0].length;
-    return html.slice(0, at) + FAVICON_LINK + TAB_SCRIPT + html.slice(at);
+    return html.slice(0, at) + meta + FAVICON_LINK + TAB_SCRIPT + html.slice(at);
 }
 
 // Draft shown to the session of this request (always a draft of the logged user's company), or null
@@ -2648,6 +2662,19 @@ const AUTH_WIDGET_CSS = `
 .yb-pop-form button:disabled{opacity:.55;cursor:default}
 .yb-pop-err{min-height:14px;font-size:11.5px;color:#d93a3a;padding:0 2px}
 @media (prefers-reduced-motion:reduce){#yb-auth .yb-bg i,#yb-auth .yb-grid{animation:none}}
+@media (max-width:640px),(pointer:coarse){
+#yb-auth{padding:12px;-webkit-text-size-adjust:100%;text-size-adjust:100%;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+#yb-auth .yb-bg i,#yb-auth .yb-grid{animation:none;will-change:auto}
+#yb-auth .yb-card{width:100%;max-width:340px;margin:auto;padding:20px 18px 18px;border-radius:20px;animation:none}
+#yb-auth .yb-logo{height:44px;margin-bottom:14px}
+#yb-auth .yb-logo span{font-size:42px}
+#yb-auth .yb-logo i{width:8px;height:8px;margin:0 0 5px 3px}
+#yb-auth .yb-tabs{margin-bottom:12px}
+#yb-auth label{margin:8px 2px 4px}
+#yb-auth input{height:42px;font-size:16px}
+#yb-auth .yb-err{min-height:16px;margin:6px 2px 4px}
+#yb-auth .yb-go{height:44px}
+}
 `;
 
 const AUTH_WIDGET_JS = `
@@ -2920,7 +2947,12 @@ const AUTH_WIDGET_JS = `
   // capture phase + stopImmediatePropagation: the chat widget's own resize handler would shrink
   // the frame back to the icon size and start a resize loop (blinking) while logged out
   window.addEventListener('resize', function(e){ e.stopImmediatePropagation(); placeSoon(); }, true);
-  setTimeout(function(){ email.focus(); }, 50);
+  // used by the early resize guard injected in the page head (see TAB_SCRIPT)
+  window.__ybPlaceSoon = placeSoon;
+  // no auto-focus on touch devices: the keyboard popping up resizes the viewport on load
+  var coarse = false;
+  try { coarse = !!(window.matchMedia && window.matchMedia('(pointer:coarse)').matches); } catch (e) {}
+  if (!coarse) setTimeout(function(){ email.focus(); }, 50);
 })();
 `;
 
