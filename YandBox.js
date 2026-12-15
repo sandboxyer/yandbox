@@ -2249,9 +2249,94 @@ function defaultProject(now) {
 const VIEWS = new Map(); // sha(session token) -> { draft, userId, at }
 const EMPTY_PAGE_HTML = '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Blank Page</title></head><body></body></html>';
 
+// The key is the login session PLUS the browser tab (X-YB-Tab header / ?tab= on the SSE url),
+// so several tabs of the same account each keep their own page.
 function sessionKeyOf(req) {
     const token = parseCookies(req)[SESSION_COOKIE];
-    return token ? sha(token) : null;
+    if (!token) return null;
+    let tab = '';
+    try {
+        tab = String((req.headers && req.headers['x-yb-tab']) || '');
+        if (!tab && req.url) tab = new URL(req.url, 'http://localhost').searchParams.get('tab') || '';
+    } catch (err) {}
+    tab = String(tab).replace(/[^A-Za-z0-9]/g, '').slice(0, 40);
+    return sha(token) + (tab ? ':' + tab : '');
+}
+
+// Script injected in index.html and chat.html: gives every browser tab its own id (sent on every
+// request and on the SSE connection) and keeps the tab title as "YandBox - <page name>".
+const TAB_SCRIPT = '<script>' + `
+(function(){
+  var id = '';
+  try {
+    id = sessionStorage.getItem('ybTab') || '';
+    if (!id) {
+      id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      sessionStorage.setItem('ybTab', id);
+    }
+  } catch (e) {}
+  if (!id) id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+  var nativeFetch = window.fetch;
+  window.fetch = function(u, o) {
+    o = o || {};
+    try {
+      var h = new Headers(o.headers || {});
+      h.set('X-YB-Tab', id);
+      o = Object.assign({}, o, { headers: h });
+    } catch (e) {}
+    return nativeFetch.call(window, u, o);
+  };
+
+  var label = '';
+  var NativeES = window.EventSource;
+  window.EventSource = function(u, c) {
+    u = String(u);
+    u += (u.indexOf('?') < 0 ? '?' : '&') + 'tab=' + encodeURIComponent(id);
+    var es = new NativeES(u, c);
+    try {
+      es.addEventListener('message', function(ev) {
+        try {
+          var d = JSON.parse(ev.data);
+          if (d && d.type === 'update-html' && window === window.top) setTimeout(refresh, 50);
+        } catch (e) {}
+      });
+    } catch (e) {}
+    return es;
+  };
+  window.EventSource.prototype = NativeES.prototype;
+  window.EventSource.CONNECTING = 0;
+  window.EventSource.OPEN = 1;
+  window.EventSource.CLOSED = 2;
+
+  if (window !== window.top) return;
+
+  function apply() {
+    if (!label) return;
+    var t = document.title || '';
+    if (/^(Generating|✓)/.test(t)) return;
+    var want = 'YandBox - ' + label;
+    if (t !== want) document.title = want;
+  }
+  function refresh() {
+    nativeFetch.call(window, '/api/view-name', { headers: { 'X-YB-Tab': id }, credentials: 'same-origin' })
+      .then(function(r) { return r.json(); })
+      .then(function(d) { if (d && d.label) { label = d.label; apply(); } })
+      .catch(function() {});
+  }
+  try {
+    new MutationObserver(apply).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  } catch (e) {}
+  document.addEventListener('DOMContentLoaded', refresh);
+  setInterval(refresh, 4000);
+})();
+` + '<\/script>';
+
+function injectTabScript(html) {
+    const m = /<head[^>]*>/i.exec(html);
+    if (!m) return TAB_SCRIPT + html;
+    const at = m.index + m[0].length;
+    return html.slice(0, at) + TAB_SCRIPT + html.slice(at);
 }
 
 // Draft shown to the session of this request (always a draft of the logged user's company), or null
@@ -2335,7 +2420,7 @@ function pruneViews() {
         const db = loadUsersDb();
         const now = Date.now();
         for (const key of [...VIEWS.keys()]) {
-            const s = db.sessions[key];
+            const s = db.sessions[key.split(':')[0]];
             if (!s || s.expires < now) VIEWS.delete(key);
         }
         gcDraftLocks();
@@ -2395,7 +2480,13 @@ function handleAuthApi(req, res, pathname) {
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
         const done = () => sendJson(res, 200, { success: true }, { 'Set-Cookie': clearSessionCookie() });
         const token = parseCookies(req)[SESSION_COOKIE];
-        if (token) { VIEWS.delete(sha(token)); gcDraftLocks(); }
+        if (token) {
+            const base = sha(token);
+            for (const k of [...VIEWS.keys()]) {
+                if (k === base || k.startsWith(base + ':')) VIEWS.delete(k);
+            }
+            gcDraftLocks();
+        }
         if (!token) done();
         else mainDb.tx(db => {
             if (!db.sessions[sha(token)]) return DB_SKIP;
@@ -3842,6 +3933,13 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 return;
             }
 
+            // Name of the page this browser tab is looking at (used for the tab title)
+            if (pathname === '/api/view-name' && req.method === 'GET') {
+                const nameDraft = getSessionUser(req) ? getViewDraft(req) : null;
+                sendJson(res, 200, { label: nameDraft ? draftLabel(nameDraft) : null });
+                return;
+            }
+
             // Draft (page) management used by the chat widget.
             // Drafts (instances) are grouped by project: one project of the company of the logged user.
             if (pathname === '/api/drafts' && req.method === 'GET') {
@@ -4090,7 +4188,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 try {
                     const chatHtml = readFileSync('./chat.html', 'utf8');
                     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-                    res.end(injectAuthLayer(chatHtml, getSessionUser(req)));
+                    res.end(injectTabScript(injectAuthLayer(chatHtml, getSessionUser(req))));
                 } catch (err) {
                     res.writeHead(500);
                     res.end('Error loading chat.html');
@@ -4103,7 +4201,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 try {
                     const indexHtml = readFileSync('./index.html').toString();
                     res.writeHead(200, { 'Content-Type': 'text/html' });
-                    res.end(indexHtml);
+                    res.end(injectTabScript(indexHtml));
                 } catch (err) {
                     res.writeHead(500);
                     res.end('Error loading index.html');
@@ -4195,7 +4293,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         res.write('data: {"type":"connected"}\n\n');
         // live events are routed by the login session of this browser (see VIEWS)
         res.ybKey = sessionKeyOf(req);
-        res.ybReq = { headers: { cookie: req.headers.cookie } };
+        res.ybReq = { headers: { cookie: req.headers.cookie, 'x-yb-tab': req.headers['x-yb-tab'] }, url: req.url };
         res.on('error', () => {});
         this.sseClients.add(res);
 
