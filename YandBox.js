@@ -255,6 +255,9 @@ function releaseLock(dir) {
     }
 }
 
+// A failing request must never take the whole server (and every other session) down
+process.on('unhandledRejection', err => { console.error('Unhandled rejection:', err); });
+
 // Whatever way the process ends, free the locks it holds
 process.on('exit', () => {
     [...HELD_LOCKS].forEach(d => releaseLock(d));
@@ -911,6 +914,107 @@ function defaultProject(now) {
     return { id: crypto.randomUUID(), name: 'Project 1', createdAt: now, updatedAt: now };
 }
 
+// ---------- Per-session views (real isolation) ----------
+// Every login session (= one browser) looks at, chats with and generates into ITS OWN draft.
+// Switching, generating, reverting or cancelling in one session never moves the server or any
+// other session. Live events (SSE) are routed by the same session key.
+const VIEWS = new Map(); // sha(session token) -> { draft, userId, at }
+const EMPTY_PAGE_HTML = '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Blank Page</title></head><body></body></html>';
+
+function sessionKeyOf(req) {
+    const token = parseCookies(req)[SESSION_COOKIE];
+    return token ? sha(token) : null;
+}
+
+// Draft shown to the session of this request (always a draft of the logged user's company), or null
+function getViewDraft(req) {
+    try {
+        const user = getSessionUser(req);
+        const key = sessionKeyOf(req);
+        if (!user || !key) return null;
+        const company = findCompanyByOwner(user.id);
+        if (!company) return null;
+        const view = VIEWS.get(key);
+        if (view && view.userId === user.id && draftOwnedByCompany(view.draft, company) && existsSync(instanceDir(view.draft))) {
+            return view.draft;
+        }
+        // first visit of this session (or its draft is gone): start from the draft the server works in
+        // when it belongs to this account, otherwise from the first draft of the account
+        const draft = (APP.name && draftOwnedByCompany(APP.name, company)) ? APP.name : userFirstDraft(company, user);
+        if (!draft) {
+            VIEWS.delete(key);
+            return null;
+        }
+        VIEWS.set(key, { draft, userId: user.id, at: Date.now() });
+        return draft;
+    } catch (err) {
+        return null;
+    }
+}
+
+// Point THIS session at one of its drafts: takes the folder lock (one process per draft folder) and
+// makes sure the draft has its base files. The server and the other sessions are not affected.
+async function openDraftForView(req, id) {
+    const user = getSessionUser(req);
+    const key = sessionKeyOf(req);
+    if (!user || !key) return { ok: false, error: 'Not logged in' };
+    const bad = validateInstanceName(id);
+    if (bad) return { ok: false, error: bad };
+    const dir = instanceDir(id);
+    if (!existsSync(dir)) return { ok: false, error: 'Draft not found' };
+    const lock = acquireLock(dir);
+    if (!lock.ok) return { ok: false, error: lockMessage(id, lock) };
+    try {
+        await APP.yandbox.ensureBaseFiles(dir);
+    } catch (err) {
+        gcDraftLocks();
+        return { ok: false, error: err.message };
+    }
+    VIEWS.set(key, { draft: id, userId: user.id, at: Date.now() });
+    gcDraftLocks();
+    return { ok: true };
+}
+
+// A new draft folder: its config file (a folder is listed as a draft once it has one)
+function initDraftDir(id) {
+    const dir = instanceDir(id);
+    mkdirSync(dir, { recursive: true });
+    const cfgPath = path.join(dir, 'yandbox-config.json');
+    if (!existsSync(cfgPath)) {
+        const g = loadGlobalSaved();
+        writeFileSync(cfgPath, JSON.stringify({
+            totalCost: 0,
+            requests: [],
+            generationMode: g.generationMode || 'balanced',
+            allowedDomains: g.allowedDomains || []
+        }, null, 2));
+    }
+}
+
+// Release the folder locks of drafts that no session is looking at and nobody is generating in
+function gcDraftLocks() {
+    const inUse = new Set([APP.dir]);
+    VIEWS.forEach(v => inUse.add(instanceDir(v.draft)));
+    if (APP.yandbox && APP.yandbox.generations) APP.yandbox.generations.forEach((g, dir) => inUse.add(dir));
+    [...HELD_LOCKS].forEach(dir => {
+        if (path.dirname(dir) === INSTANCES_ROOT && !inUse.has(dir)) releaseLock(dir);
+    });
+}
+
+// Forget the views of sessions that expired or were removed
+function pruneViews() {
+    try {
+        const db = loadUsersDb();
+        const now = Date.now();
+        for (const key of [...VIEWS.keys()]) {
+            const s = db.sessions[key];
+            if (!s || s.expires < now) VIEWS.delete(key);
+        }
+        gcDraftLocks();
+    } catch (err) {}
+}
+setInterval(pruneViews, 60000).unref();
+
 function rateBlocked(key) {
     const r = AUTH_FAILS.get(key);
     if (!r) return false;
@@ -963,6 +1067,7 @@ function handleAuthApi(req, res, pathname) {
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
         const done = () => sendJson(res, 200, { success: true }, { 'Set-Cookie': clearSessionCookie() });
         const token = parseCookies(req)[SESSION_COOKIE];
+        if (token) { VIEWS.delete(sha(token)); gcDraftLocks(); }
         if (!token) done();
         else mainDb.tx(db => {
             if (!db.sessions[sha(token)]) return DB_SKIP;
@@ -1655,8 +1760,9 @@ class YandBox {
         if (active) this.chatHistory = history;
     }
 
-    _getChatHistoryContext() {
-        if (this.chatHistory.length === 0) return '';
+    _getChatHistoryContext(dir) {
+        const history = this._chatHistoryOf(dir);
+        if (history.length === 0) return '';
         
         const maxTotalTokens = 1200;
         const maxTokensPerMessage = 200;
@@ -1664,7 +1770,7 @@ class YandBox {
         let totalTokens = 0;
         
         // Process from most recent to oldest
-        const recentHistory = [...this.chatHistory].reverse();
+        const recentHistory = [...history].reverse();
         
         for (const entry of recentHistory) {
             if (totalTokens >= maxTotalTokens) break;
@@ -1708,14 +1814,76 @@ class YandBox {
         }\n\nUse this context to understand the user's evolving requirements. Build upon previous changes rather than starting from scratch. Maintain consistency with the user's established preferences.\n`;
     }
 
-    clearChatHistory() {
+    // Chat history of a draft folder (the folder the process works in keeps it in memory)
+    _chatHistoryOf(dir) {
+        if (!dir || dir === process.cwd()) return this.chatHistory;
+        try {
+            const file = path.join(dir, 'yandbox-chat-history.json');
+            const list = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+            return Array.isArray(list) ? list : [];
+        } catch (err) {
+            return [];
+        }
+    }
+
+    // Chat history of the draft shown to the session of this request
+    _sessionHistory(req) {
+        const draftId = getViewDraft(req);
+        return draftId ? this._chatHistoryOf(instanceDir(draftId)) : [];
+    }
+
+    // Generation mode / allowed domains of a draft folder (each draft keeps its own)
+    _draftSettings(dir) {
+        if (!dir || dir === process.cwd()) return { mode: this.generationMode, domains: this.allowedDomains };
+        try {
+            const cfg = JSON.parse(readFileSync(path.join(dir, 'yandbox-config.json'), 'utf8'));
+            return {
+                mode: ['vanilla', 'balanced', 'external'].includes(cfg.generationMode) ? cfg.generationMode : 'balanced',
+                domains: Array.isArray(cfg.allowedDomains) ? cfg.allowedDomains : []
+            };
+        } catch (err) {
+            return { mode: 'balanced', domains: [] };
+        }
+    }
+
+    _saveDraftSettings(dir, mode, domains) {
+        if (!dir || dir === process.cwd()) {
+            if (mode) this.generationMode = mode;
+            if (domains) this.allowedDomains = domains;
+            this.saveConfig();
+            return;
+        }
+        try {
+            const cfgPath = path.join(dir, 'yandbox-config.json');
+            const data = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, 'utf8')) : {};
+            if (mode) data.generationMode = mode;
+            if (domains) data.allowedDomains = domains;
+            writeFileSync(cfgPath, JSON.stringify(data, null, 2));
+        } catch (err) {}
+    }
+
+    _sessionSettings(req) {
+        const draftId = getViewDraft(req);
+        return this._draftSettings(draftId ? instanceDir(draftId) : null);
+    }
+
+    // Refiner prompt for the mode / domains of ONE draft (several drafts generate at the same time)
+    _refinerPrompt(settings, props) {
+        return this.pageRefiner.GetPrompt(Object.assign({}, props, { mode: settings.mode, domains: settings.domains }));
+    }
+
+    clearChatHistory(dir) {
+        if (dir && dir !== process.cwd()) {
+            try { writeFileSync(path.join(dir, 'yandbox-chat-history.json'), '[]'); } catch (err) {}
+            return;
+        }
         this.chatHistory = [];
         this.saveChatHistory();
     }
 
     // ============ EXISTING METHODS (UNCHANGED FUNCTIONALITY) ============
 
-    _getGenerationModeConstraints() {
+    _getGenerationModeConstraints(mode) {
         const modeConstraints = {
             vanilla: `
 EXTERNAL RESOURCES RESTRICTION (VANILLA MODE):
@@ -1749,16 +1917,18 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 - Use any resources that enhance the design and functionality`
         };
         
-        return modeConstraints[this.generationMode] || modeConstraints.balanced;
+        return modeConstraints[mode || this.generationMode] || modeConstraints.balanced;
     }
 
-    _getDomainRestrictions() {
-        if (this.generationMode === 'vanilla') {
+    _getDomainRestrictions(mode, domains) {
+        mode = mode || this.generationMode;
+        domains = domains || this.allowedDomains;
+        if (mode === 'vanilla') {
             return '\n⚠️ ZERO EXTERNAL REQUESTS - All content must be self-contained\n';
         }
         
-        if (this.allowedDomains.length > 0) {
-            return `\nALLOWED EXTERNAL DOMAINS: ${this.allowedDomains.join(', ')}\nOnly these domains are permitted for external resources.\n`;
+        if (domains.length > 0) {
+            return `\nALLOWED EXTERNAL DOMAINS: ${domains.join(', ')}\nOnly these domains are permitted for external resources.\n`;
         }
         
         return '';
@@ -2037,9 +2207,9 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         this._watchMainHtml();
     }
 
-    async ensureBaseFiles() {
+    async ensureBaseFiles(dir) {
         const files = ['index.html', 'chat.html', 'main.html'];
-        const rootDir = process.cwd();
+        const rootDir = dir || process.cwd();
 
         for (const file of files) {
             const rootPath = path.join(rootDir, file);
@@ -2109,9 +2279,9 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             if (pathname === '/chat' && req.method === 'POST') {
                 const chatUser = getSessionUser(req);
                 const chatCompany = chatUser ? findCompanyByOwner(chatUser.id) : null;
-                const chatDraft = path.basename(process.cwd());
-                if (chatCompany && draftOwnedByCompany(chatDraft, chatCompany)) {
-                    this.handleChatMessage(req, res);
+                const chatDraft = getViewDraft(req);
+                if (chatCompany && chatDraft && draftOwnedByCompany(chatDraft, chatCompany)) {
+                    this.handleChatMessage(req, res, chatDraft);
                 } else {
                     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
                     res.write(`data: ${JSON.stringify({ type: 'token', token: '⚠️ Create or select a draft of your account first.' })}\n\n`);
@@ -2123,7 +2293,9 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
             // Cancel current generation
             if (pathname === '/cancel-generation' && req.method === 'POST') {
-                this.cancelGeneration();
+                // only the generation of the draft THIS session shows can be cancelled
+                const cancelDraft = getViewDraft(req);
+                if (cancelDraft) this.cancelGeneration(instanceDir(cancelDraft));
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ success: true }));
                 return;
@@ -2131,7 +2303,9 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
             // Clear chat history endpoint
             if (pathname === '/api/clear-history' && req.method === 'POST') {
-                this.clearChatHistory();
+                const clearDraft = getViewDraft(req);
+                if (!clearDraft) return sendJson(res, 401, { error: 'Not logged in' });
+                this.clearChatHistory(instanceDir(clearDraft));
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ success: true, message: 'Chat history cleared' }));
                 return;
@@ -2141,8 +2315,8 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             if (pathname === '/api/chat-history' && req.method === 'GET') {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ 
-                    history: this.chatHistory,
-                    count: this.chatHistory.length,
+                    history: this._sessionHistory(req),
+                    count: this._sessionHistory(req).length,
                     maxMessages: 6
                 }));
                 return;
@@ -2152,7 +2326,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             if (pathname === '/api/mode' && req.method === 'GET') {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ 
-                    mode: this.generationMode,
+                    mode: this._sessionSettings(req).mode,
                     allowedDomains: this.allowedDomains 
                 }));
                 return;
@@ -2164,15 +2338,27 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 req.on('end', () => {
                     try {
                         const { mode, domains } = JSON.parse(body);
+                        // each draft keeps its own mode: only the draft THIS session shows is changed
+                        const modeDraft = getViewDraft(req);
+                        if (!modeDraft) {
+                            res.writeHead(401, { 'Content-Type': 'application/json' });
+                            res.end(JSON.stringify({ error: 'Not logged in' }));
+                            return;
+                        }
+                        const modeDir = instanceDir(modeDraft);
+                        const current = this._draftSettings(modeDir);
+                        let newMode = current.mode;
+                        let newDomains = current.domains;
                         if (mode && ['vanilla', 'balanced', 'external'].includes(mode)) {
-                            this.generationMode = mode;
+                            newMode = mode;
                         }
                         if (domains && Array.isArray(domains)) {
-                            this.allowedDomains = domains;
+                            newDomains = domains;
                         }
                         this.saveConfig();
                         res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: true, mode: this.generationMode }));
+                        this._saveDraftSettings(modeDir, newMode, newDomains);
+                        res.end(JSON.stringify({ success: true, mode: newMode }));
                     } catch (err) {
                         res.writeHead(400, { 'Content-Type': 'application/json' });
                         res.end(JSON.stringify({ error: err.message }));
@@ -2183,7 +2369,8 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
             // Version history list (stored in the database, per draft)
             if (pathname === '/api/versions' && req.method === 'GET') {
-                const versions = getPageVersions(path.basename(process.cwd()));
+                const versionsDraft = getViewDraft(req);
+                const versions = versionsDraft ? getPageVersions(versionsDraft) : [];
                 const list = versions.map((v, i) => ({
                     index: i,
                     timestamp: v.timestamp,
@@ -2202,7 +2389,9 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 req.on('end', async () => {
                     try {
                         const { index } = JSON.parse(body);
-                        await this.revertToVersion(index);
+                        const revertDraft = getViewDraft(req);
+                        if (!revertDraft) throw new Error('Not logged in');
+                        await this.revertToVersion(index, revertDraft);
                         res.writeHead(200, { 'Content-Type': 'application/json' });
                         res.end(JSON.stringify({ success: true }));
                     } catch (err) {
@@ -2215,6 +2404,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
             // Test connection endpoint
             if (pathname === '/api/test-connection' && req.method === 'GET') {
+                if (!getSessionUser(req)) return sendJson(res, 401, { error: 'Not logged in' });
                 this.handleTestConnection(req, res);
                 return;
             }
@@ -2332,6 +2522,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 let projects = [];
                 let draftProject = {};
                 let firstProjectId = null;
+                const activeDraft = u ? getViewDraft(req) : null;
                 try {
                     const db = loadUsersDb();
                     company = u ? (db.companies.find(c => c.ownerId === u.id) || null) : null;
@@ -2345,12 +2536,12 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 const requested = url.searchParams.get('project');
                 let projectId = null;
                 if (requested && projects.some(p => p.id === requested)) projectId = requested;
-                else if (company) projectId = projects.some(p => p.id === draftProject[APP.name]) ? draftProject[APP.name] : firstProjectId;
+                else if (company) projectId = projects.some(p => p.id === draftProject[activeDraft]) ? draftProject[activeDraft] : firstProjectId;
 
                 let drafts = listInstances().map(n => ({
                     name: n,
                     label: draftLabel(n),
-                    active: n === APP.name,
+                    active: n === activeDraft,
                     projectId: draftProject[n] || null
                 }));
                 // isolation: only drafts whose project belongs to the logged user's company
@@ -2374,7 +2565,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 } catch (err) {}
                 sendJson(res, 200, {
                     drafts,
-                    active: APP.name,
+                    active: activeDraft,
                     projectId,
                     projects,
                     company: companyPublic(company),
@@ -2392,6 +2583,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                         const bad = validateInstanceName(name);
                         if (bad) return sendJson(res, 400, { error: bad });
                         const u = getSessionUser(req);
+                        if (!u) return sendJson(res, 401, { error: 'Not logged in' });
                         // a new page is always a new instance: unique id, the name is only its label
                         const id = newDraftId();
                         mkdirSync(instanceDir(id), { recursive: true });
@@ -2438,10 +2630,12 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                                 return { projectId };
                             });
                             if (linked.conflict) return sendJson(res, 409, { error: 'A page with that name already exists in this project' });
-                            const r = await openInstance(id);
+                            initDraftDir(id);
+                            const r = await openDraftForView(req, id);
                             if (!r.ok) return sendJson(res, 400, { error: r.error });
                             created = true;
-                            sendJson(res, 200, { success: true, name: id, label: name, active: APP.name, projectId: linked.projectId });
+                            this.pushViewHtml(req);
+                            sendJson(res, 200, { success: true, name: id, label: name, active: id, projectId: linked.projectId });
                         } finally {
                             if (!created) {
                                 rmSync(instanceDir(id), { recursive: true, force: true });
@@ -2472,9 +2666,10 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                         if (!draftOwnedByCompany(name, userCompanyFor(req))) {
                             return sendJson(res, 404, { error: 'Draft not found' });
                         }
-                        const r = await openInstance(name);
+                        const r = await openDraftForView(req, name);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
-                        sendJson(res, 200, { success: true, name, active: APP.name });
+                        this.pushViewHtml(req);
+                        sendJson(res, 200, { success: true, name, active: name });
                     } catch (e) {
                         sendJson(res, 500, { error: e.message });
                     }
@@ -2502,13 +2697,21 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             }
 
             if (pathname === '/api/drafts/delete' && req.method === 'POST') {
-                readJsonBody(req, (err, b) => {
+                readJsonBody(req, async (err, b) => {
                     if (err) return sendJson(res, 400, { error: err.message });
                     try {
                         const name = String((b && b.name) || '').trim();
                         // isolation: only the owner (company of the logged user) may delete a draft
                         if (!draftOwnedByCompany(name, userCompanyFor(req))) {
                             return sendJson(res, 404, { error: 'Draft not found' });
+                        }
+                        // a session cannot delete the draft it is looking at
+                        const deleteView = getViewDraft(req);
+                        if (name === deleteView) return sendJson(res, 400, { error: 'Switch to another draft before deleting this one' });
+                        // the server never stays inside a folder that is about to disappear
+                        if (name === APP.name && deleteView) {
+                            const moved = await openInstance(deleteView);
+                            if (!moved.ok) return sendJson(res, 400, { error: moved.error });
                         }
                         const r = deleteDraft(name);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
@@ -2592,8 +2795,8 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                     const u = getSessionUser(req);
                     const company = u ? findCompanyByOwner(u.id) : null;
                     if (!company) { res.end(EMPTY_PAGE); return; }
-                    const activeDraft = path.basename(process.cwd());
-                    if (draftOwnedByCompany(activeDraft, company)) {
+                    const activeDraft = getViewDraft(req);
+                    if (activeDraft && draftOwnedByCompany(activeDraft, company)) {
                         const dbHtml = getPageHtml(activeDraft);
                         res.end(dbHtml !== null ? extractHtmlDocument(dbHtml) : EMPTY_PAGE);
                         return;
@@ -2604,7 +2807,13 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                     res.end(dbHtml !== null ? extractHtmlDocument(dbHtml) : EMPTY_PAGE);
                     return;
                 }
+                // only the page shells are public: config, log, history and lock files of the drafts never are
                 const filePath = path.join(process.cwd(), pathname);
+                if (pathname !== '/index.html' && pathname !== '/chat.html') {
+                    res.writeHead(404);
+                    res.end('Not found');
+                    return;
+                }
                 if (existsSync(filePath)) {
                     try {
                         const fileContent = readFileSync(filePath).toString();
@@ -2656,6 +2865,10 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         });
 
         res.write('data: {"type":"connected"}\n\n');
+        // live events are routed by the login session of this browser (see VIEWS)
+        res.ybKey = sessionKeyOf(req);
+        res.ybReq = { headers: { cookie: req.headers.cookie } };
+        res.on('error', () => {});
         this.sseClients.add(res);
 
         req.on('close', () => {
@@ -2663,10 +2876,57 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         });
     }
 
-    broadcastSSE(data) {
+    // Without a filter the event only reaches the sessions looking at the draft this process works in
+    broadcastSSE(data, filter) {
         const message = `data: ${JSON.stringify(data)}\n\n`;
+        const activeDraft = path.basename(process.cwd());
         this.sseClients.forEach(client => {
-            client.write(message);
+            const view = client.ybKey ? VIEWS.get(client.ybKey) : null;
+            if (filter ? !filter(client) : !(view && view.draft === activeDraft)) return;
+            try { client.write(message); } catch (err) {}
+        });
+    }
+
+    // Event for the sessions that are looking at one draft
+    broadcastDraft(draftId, data) {
+        this.broadcastSSE(data, client => {
+            const view = client.ybKey ? VIEWS.get(client.ybKey) : null;
+            return !!view && view.draft === draftId;
+        });
+    }
+
+    // Event for one login session (one browser)
+    broadcastSession(key, data) {
+        if (!key) return;
+        this.broadcastSSE(data, client => client.ybKey === key);
+    }
+
+    // Show this session the page of the draft it just moved to (loading view if it is still generating)
+    pushViewHtml(req) {
+        const key = sessionKeyOf(req);
+        const draftId = getViewDraft(req);
+        if (!key || !draftId) return;
+        const gen = this.generations.get(instanceDir(draftId));
+        if (gen) {
+            const p = (gen.progressState && gen.progressState.lastPercent) || 0;
+            this.broadcastSession(key, { type: 'update-html', html: this.getLoadingTemplate(p) });
+            this.broadcastSession(key, { type: 'progress', percent: p, title: `Generating... ${p}% - YandBox` });
+            return;
+        }
+        const html = getPageHtml(draftId);
+        this.broadcastSession(key, { type: 'update-html', html: html !== null ? html : EMPTY_PAGE_HTML });
+    }
+
+    // Sessions whose draft was deleted get the page of the draft they fall back to
+    refreshViewers(keys) {
+        if (!keys || !keys.length) return;
+        this.sseClients.forEach(client => {
+            if (!client.ybKey || !keys.includes(client.ybKey)) return;
+            const draftId = getViewDraft(client.ybReq);
+            const html = draftId ? getPageHtml(draftId) : null;
+            try {
+                client.write(`data: ${JSON.stringify({ type: 'update-html', html: html !== null ? html : EMPTY_PAGE_HTML })}\n\n`);
+            } catch (err) {}
         });
     }
 
@@ -2735,9 +2995,9 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         return Math.min(95, Math.max(0, Math.round(charProgress + structureProgress + timeProgress + velocityProgress)));
     }
 
-    _sendProgress(percent, force = false) {
+    _sendProgress(percent, force = false, gen = null) {
         const now = Date.now();
-        const state = this._progressState;
+        const state = gen ? (gen.sendState || (gen.sendState = { lastPercent: 0, lastUpdateTime: 0 })) : this._progressState;
         
         const minInterval = percent < 30 ? 100 : (percent < 60 ? 200 : (percent < 90 ? 300 : 150));
         const percentChanged = percent !== state.lastPercent;
@@ -2745,6 +3005,15 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         if (force || percentChanged || (now - state.lastUpdateTime) >= minInterval) {
             state.lastPercent = percent;
             state.lastUpdateTime = now;
+            if (gen) {
+                // the progress of a draft only goes to the sessions that are looking at it
+                this.broadcastDraft(path.basename(gen.dir), {
+                    type: 'progress',
+                    percent: percent,
+                    title: `Generating... ${percent}% - YandBox`
+                });
+                return;
+            }
             
             this.broadcastSSE({ 
                 type: 'progress', 
@@ -2764,8 +3033,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
     // Only the draft currently displayed in the browser receives SSE events
     _sendDraftEvent(dir, data) {
-        if (dir !== process.cwd()) return;
-        this.broadcastSSE(data);
+        this.broadcastDraft(path.basename(dir), data);
     }
 
     _safeResWrite(res, text) {
@@ -2974,8 +3242,8 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 </html>`;
     }
 
-    abortGeneration() {
-        const gen = this.currentGeneration;
+    abortGeneration(dir) {
+        const gen = dir ? this.generations.get(dir) : this.currentGeneration;
         if (!gen) return;
         
         if (gen.abortController) {
@@ -2994,43 +3262,43 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         }
         
         this._resetProgress();
-        this.currentGeneration = null;
+        this.generations.delete(gen.dir);
     }
 
-    cancelGeneration() {
-        const gen = this.currentGeneration;
+    cancelGeneration(dir) {
+        const gen = dir ? this.generations.get(dir) : this.currentGeneration;
         if (!gen) return;
         
         const backupHtml = gen.backupHtml;
         const draftId = path.basename(gen.dir);
-        this.abortGeneration();
+        this.abortGeneration(gen.dir);
         
         savePageHtml(draftId, backupHtml, null).catch(() => {});
-        this.broadcastSSE({ type: 'update-html', html: backupHtml });
+        this.broadcastDraft(draftId, { type: 'update-html', html: backupHtml });
     }
 
-    async revertToVersion(index) {
-        const draftId = path.basename(process.cwd());
+    async revertToVersion(index, targetDraft) {
+        const draftId = targetDraft || path.basename(process.cwd());
         const versions = getPageVersions(draftId);
         if (index < 0 || index >= versions.length) {
             throw new Error('Invalid version index');
         }
-        this.abortGeneration();
+        this.abortGeneration(instanceDir(draftId));
         
         const versionHtml = versions[index].html;
         await savePageHtml(draftId, versionHtml, null);
-        this.broadcastSSE({ type: 'update-html', html: versionHtml });
+        this.broadcastDraft(draftId, { type: 'update-html', html: versionHtml });
     }
 
-    async startGeneration(message, chatRes) {
+    async startGeneration(message, chatRes, targetDir) {
         // Capture everything this generation needs: switching drafts changes the
         // process directory and the "current" values while it is still running.
-        const dir = process.cwd();
+        const dir = targetDir || process.cwd();
         const provider = this.provider;
         const model = this.model;
         const AI = this.AI;
         const pageRefiner = this.pageRefiner;
-        const chatHistoryContext = this._getChatHistoryContext();
+        const chatHistoryContext = this._getChatHistoryContext(dir);
 
         const draftId = path.basename(dir);
         let currentHtml = getPageHtml(draftId);
@@ -3059,15 +3327,17 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
         this._progressState.isActive = true;
 
         const loadingHtml = this.getLoadingTemplate(0);
-        this.broadcastSSE({ type: 'update-html', html: loadingHtml });
+        this.broadcastDraft(draftId, { type: 'update-html', html: loadingHtml });
         
-        this._sendProgress(0, true);
+        this._sendProgress(0, true, gen);
 
         // The AbortSignal follows the generation through GEN_CONTEXT (AsyncLocalStorage)
 
         try {
-            const modeConstraints = this._getGenerationModeConstraints();
-            const domainRestrictions = this._getDomainRestrictions();
+            // mode / domains of THIS draft (each draft has its own)
+            const settings = this._draftSettings(dir);
+            const modeConstraints = this._getGenerationModeConstraints(settings.mode);
+            const domainRestrictions = this._getDomainRestrictions(settings.mode, settings.domains);
             const refinerPrompt = await this.pageRefiner.GetPrompt({ 
                 mode: this.generationMode,
                 domains: this.allowedDomains 
@@ -3152,7 +3422,7 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                         );
                         
                         gen.progressState.lastPercent = percent;
-                        if (dir === process.cwd()) this._sendProgress(percent);
+                        this._sendProgress(percent, false, gen);
                     }
                 }
             };
@@ -3175,7 +3445,7 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                 }
             }
 
-            if (dir === process.cwd()) this._sendProgress(100, true);
+            this._sendProgress(100, true, gen);
             this._sendDraftEvent(dir, { 
                 type: 'progress', 
                 percent: 100,
@@ -3272,11 +3542,12 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
             }
         } finally {
             if (this.generations.get(dir) === gen) this.generations.delete(dir);
+            gcDraftLocks();
             this._resetProgress();
         }
     }
 
-    async handleChatMessage(req, res) {
+    async handleChatMessage(req, res, draftId) {
         let body = '';
         
         req.on('data', chunk => {
@@ -3295,7 +3566,20 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
                     return;
                 }
 
-                if (this.currentGeneration) {
+                // one process per draft folder: take the lock of the draft this session is generating into
+                if (draftId) {
+                    const draftLock = acquireLock(instanceDir(draftId));
+                    if (!draftLock.ok) {
+                        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                        res.write(`data: ${JSON.stringify({ type: 'token', token: '❌ ' + lockMessage(draftId, draftLock) })}\n\n`);
+                        res.write('data: {"type":"end"}\n\n');
+                        res.end();
+                        return;
+                    }
+                }
+
+                // one generation at a time PER DRAFT (other drafts and other accounts keep generating)
+                if (draftId ? this.generations.has(instanceDir(draftId)) : this.currentGeneration) {
                     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
                     res.write(`data: ${JSON.stringify({ type: 'token', token: '⏳ A generation is already in progress. Please wait or cancel it.' })}\n\n`);
                     res.write('data: {"type":"end"}\n\n');
@@ -3311,7 +3595,7 @@ Output ONLY the raw HTML without markdown fences or explanations. Ensure the HTM
 
                 res.write(`data: ${JSON.stringify({ type: 'token', token: '🔄 Generating new page...' })}\n\n`);
                 
-                this.startGeneration(message, res);
+                this.startGeneration(message, res, draftId ? instanceDir(draftId) : undefined);
 
             } catch (error) {
                 if (!res.headersSent) {
@@ -3948,6 +4232,11 @@ function deleteDraft(name) {
     try {
         releaseLock(dir);
         rmSync(dir, { recursive: true, force: true });
+        // sessions that were looking at it move to another draft
+        const watchers = [];
+        VIEWS.forEach((v, k) => { if (v.draft === name) watchers.push(k); });
+        watchers.forEach(k => VIEWS.delete(k));
+        if (APP.yandbox) setImmediate(() => APP.yandbox.refreshViewers(watchers));
         // unlink the draft from its project
         try {
             mainDb.txSync(db => {
@@ -4005,7 +4294,7 @@ async function openInstanceNow(name) {
     }
     APP.name = name;
     APP.dir = dir;
-    if (prevDir) releaseLock(prevDir); // free the previous directory for other processes
+    if (prevDir) gcDraftLocks(); // free the previous directory for other processes (unless a session still uses it)
     saveActiveDraft(name);
     return { ok: true };
 }
