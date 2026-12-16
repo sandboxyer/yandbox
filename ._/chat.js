@@ -1128,6 +1128,17 @@ const html = `<!DOCTYPE html>
         });
         row.appendChild(ren);
 
+        var cl = document.createElement('button');
+        cl.type = 'button';
+        cl.className = 'yb-rb';
+        cl.textContent = '⧉';
+        cl.title = 'Duplicate';
+        cl.addEventListener('click', function(e){
+            e.stopPropagation();
+            ybCloneDraft(dr.name);
+        });
+        row.appendChild(cl);
+
         var del = document.createElement('button');
         del.type = 'button';
         del.className = 'yb-rb';
@@ -1175,9 +1186,129 @@ const html = `<!DOCTYPE html>
     }
 
     // ---------- Projects: the header selector groups the drafts ----------
+    var ybSuppressProjClick = false;
+
     function ybSetCompany(name) {
         var t = document.getElementById('chat-title');
         if (t && name) t.textContent = name;
+    }
+
+    // Inline project rename (replaces the pill name with an input; Enter saves, Esc cancels)
+    function ybEditProjectInline(p) {
+        var strip = document.getElementById('yb-projects');
+        if (!strip) return;
+        var old = strip.querySelector('#yb-new-project-name');
+        if (old) { old.focus(); return; }
+        var inp = document.createElement('input');
+        inp.type = 'text';
+        inp.id = 'yb-new-project-name';
+        inp.value = p.name;
+        inp.maxLength = 80;
+        inp.spellcheck = false;
+        inp.setAttribute('autocomplete', 'off');
+        inp.setAttribute('enterkeyhint', 'done');
+        strip.appendChild(inp);
+        strip.scrollLeft = strip.scrollWidth;
+        inp.focus();
+        inp.select();
+        var finished = false;
+        function finish(save) {
+            if (finished) return;
+            finished = true;
+            try { inp.blur(); } catch (e) {}
+            var v = ybClean(inp.value);
+            if (inp.parentNode) inp.parentNode.removeChild(inp);
+            if (save && v && v !== p.name) {
+                ybApi('/api/projects/rename', { id: p.id, name: v }).then(function(d){
+                    if (d.__ok && d.success) {
+                        ybMsg('Project renamed to ' + v);
+                        ybLoadDrafts(ybProjectId);
+                    } else {
+                        ybMsg((d && d.error) || 'Could not rename the project');
+                    }
+                });
+            }
+        }
+        inp.addEventListener('keydown', function(e){
+            if (e.key === 'Enter' || e.keyCode === 13) { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+            e.stopPropagation();
+        });
+        inp.addEventListener('blur', function(){ finish(YB_TOUCH); });
+    }
+
+    function ybCloneProject(p) {
+        ybMsg('Cloning project ' + p.name + '...');
+        ybApi('/api/projects/clone', { id: p.id }).then(function(d){
+            if (!(d.__ok && d.success && d.project)) {
+                ybMsg((d && d.error) || 'Could not clone the project');
+                return;
+            }
+            ybProjectId = d.project.id;
+            ybMsg('Project ' + d.project.name + ' created');
+            ybLoadDrafts(ybProjectId);
+        });
+    }
+
+    function ybDeleteProject(p) {
+        ybMsg('Deleting project ' + p.name + '...');
+        ybApi('/api/projects/delete', { id: p.id }).then(function(d){
+            if (!(d.__ok && d.success)) {
+                ybMsg((d && d.error) || 'Could not delete the project');
+                return;
+            }
+            if (ybProjectId === p.id) ybProjectId = '';
+            ybMsg('Project deleted');
+            ybLoadDrafts();
+        });
+    }
+
+    // Right-click / long-press menu on a project pill: Rename, Clone, Delete
+    function ybOpenProjectMenu(btn, p) {
+        ybCloseQMenu();
+        var menu = document.createElement('div');
+        menu.className = 'yb-qmenu';
+        menu.style.visibility = 'hidden';
+        var title = document.createElement('div');
+        title.className = 'yb-qmenu-title';
+        title.textContent = p.name;
+        menu.appendChild(title);
+        var defs = [
+            { act: 'rename', text: '✎ Rename' },
+            { act: 'clone', text: '⧉ Clone project' },
+            { act: 'delete', text: '✕ Delete' }
+        ];
+        defs.forEach(function(def){
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = def.text;
+            b.setAttribute('data-act', def.act);
+            if (def.act === 'delete') b.className = 'danger';
+            menu.appendChild(b);
+        });
+        document.body.appendChild(menu);
+        ybQMenu = menu;
+        var r = btn.getBoundingClientRect();
+        var mw = 168;
+        var mh = menu.offsetHeight || 140;
+        var left = r.left;
+        var top = r.bottom + 4;
+        if (left + mw > window.innerWidth - 6) left = window.innerWidth - mw - 6;
+        if (left < 6) left = 6;
+        if (top + mh > window.innerHeight - 6) top = Math.max(6, r.top - mh - 4);
+        menu.style.left = left + 'px';
+        menu.style.top = top + 'px';
+        menu.style.visibility = '';
+        menu.addEventListener('click', function(e){
+            var b = (e.target.closest) ? e.target.closest('button[data-act]') : null;
+            if (!b) return;
+            e.stopPropagation();
+            var act = b.getAttribute('data-act');
+            ybCloseQMenu();
+            if (act === 'rename') ybEditProjectInline(p);
+            else if (act === 'clone') ybCloneProject(p);
+            else if (act === 'delete') ybDeleteProject(p);
+        });
     }
 
     function ybRenderProjectSelect() {
@@ -1203,8 +1334,32 @@ const html = `<!DOCTYPE html>
                 b.className = 'yb-proj' + (p.id === ybProjectId ? ' active' : '');
                 b.dataset.id = p.id;
                 b.textContent = p.name;
-                b.title = p.name;
-                b.addEventListener('click', function(){ ybProjectChange(p.id); });
+                b.title = p.name + ' · right-click to edit';
+                b.addEventListener('click', function(e){
+                    if (ybSuppressProjClick) { e.stopPropagation(); return; }
+                    ybProjectChange(p.id);
+                });
+                b.addEventListener('contextmenu', function(e){
+                    e.preventDefault();
+                    e.stopPropagation();
+                    ybOpenProjectMenu(b, p);
+                });
+                var lpTimer = null, tStartX = 0, tStartY = 0;
+                b.addEventListener('touchstart', function(e){
+                    clearTimeout(lpTimer);
+                    var t = e.touches[0];
+                    tStartX = t.clientX; tStartY = t.clientY;
+                    lpTimer = setTimeout(function(){
+                        ybSuppressProjClick = true;
+                        setTimeout(function(){ ybSuppressProjClick = false; }, 400);
+                        ybOpenProjectMenu(b, p);
+                    }, 500);
+                }, { passive: true });
+                b.addEventListener('touchmove', function(e){
+                    var t = e.touches[0];
+                    if (Math.abs(t.clientX - tStartX) > 8 || Math.abs(t.clientY - tStartY) > 8) clearTimeout(lpTimer);
+                }, { passive: true });
+                b.addEventListener('touchend', function(){ clearTimeout(lpTimer); }, { passive: true });
                 strip.insertBefore(b, pending || null);
             });
             var act = strip.querySelector('.yb-proj.active');
@@ -1596,6 +1751,7 @@ const html = `<!DOCTYPE html>
             { act: 'left', text: '← Move left' },
             { act: 'right', text: 'Move right →' },
             { act: 'rename', text: '✎ Rename' },
+            { act: 'clone', text: '⧉ Clone' },
             { act: 'manage', text: '⚙ Manage draft' },
             { act: 'delete', text: '✕ Delete' }
         ];
@@ -1640,6 +1796,7 @@ const html = `<!DOCTYPE html>
             if (act === 'left') ybMoveDraft(dr.name, -1);
             else if (act === 'right') ybMoveDraft(dr.name, 1);
             else if (act === 'rename') ybEditChip(chip, dr.name);
+            else if (act === 'clone') ybCloneDraft(dr.name);
             else if (act === 'manage') ybOpenManage(dr.name);
             else if (act === 'delete') ybDeleteDraft(dr.name);
         });
@@ -1698,6 +1855,18 @@ const html = `<!DOCTYPE html>
         return ybApi('/api/drafts/rename', { from: from, to: to }).then(function(d){
             ybMsg(d.__ok && d.success ? 'Renamed to ' + to : ((d && d.error) || 'Rename failed'));
             return ybLoadDrafts();
+        });
+    }
+
+    function ybCloneDraft(name) {
+        var shown = ybLabel(name);
+        ybMsg('Cloning ' + shown + '...');
+        return ybApi('/api/drafts/clone', { name: name }).then(function(d){
+            if (d.__ok && d.success) {
+                ybMsg('Cloned to ' + (d.label || 'copy'));
+                return ybLoadDrafts(ybProjectId);
+            }
+            ybMsg((d && d.error) || 'Clone failed');
         });
     }
 

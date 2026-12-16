@@ -4013,6 +4013,116 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 return;
             }
 
+            // Edit a project of the logged user's company: rename, clone (with its pages) or delete
+            if (pathname === '/api/projects/rename' && req.method === 'POST') {
+                readJsonBody(req, async (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    const u = getSessionUser(req);
+                    if (!u) return sendJson(res, 401, { error: 'Not logged in' });
+                    const id = String((b && b.id) || '');
+                    const name = String((b && b.name) || '').trim();
+                    if (!id) return sendJson(res, 400, { error: 'Project id required' });
+                    if (!name) return sendJson(res, 400, { error: 'Project name required' });
+                    if (name.length > 80) return sendJson(res, 400, { error: 'Project name is too long' });
+                    try {
+                        const out = await mainDb.tx(db => {
+                            const company = db.companies.find(c => c.ownerId === u.id);
+                            if (!company || !Array.isArray(company.projects)) return { missing: true };
+                            const project = company.projects.find(p => p.id === id);
+                            if (!project) return { missing: true };
+                            if (company.projects.some(p => p.id !== id && String(p.name).toLowerCase() === name.toLowerCase())) {
+                                return { conflict: true };
+                            }
+                            project.name = name;
+                            project.updatedAt = new Date().toISOString();
+                            company.updatedAt = project.updatedAt;
+                            return { ok: true, project: { id: project.id, name: project.name } };
+                        });
+                        if (out.missing) return sendJson(res, 404, { error: 'Project not found' });
+                        if (out.conflict) return sendJson(res, 409, { error: 'A project with that name already exists' });
+                        sendJson(res, 200, { success: true, project: out.project });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            if (pathname === '/api/projects/delete' && req.method === 'POST') {
+                readJsonBody(req, async (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    const u = getSessionUser(req);
+                    if (!u) return sendJson(res, 401, { error: 'Not logged in' });
+                    const id = String((b && b.id) || '');
+                    if (!id) return sendJson(res, 400, { error: 'Project id required' });
+                    try {
+                        const existing = listInstances();
+                        const out = await mainDb.tx(db => {
+                            const company = db.companies.find(c => c.ownerId === u.id);
+                            if (!company || !Array.isArray(company.projects)) return { missing: true };
+                            if (!company.projects.some(p => p.id === id)) return { missing: true };
+                            // pages are never deleted silently: refuse while the project still has some
+                            if (existing.some(n => db.data.draftProject[n] === id)) return { notEmpty: true };
+                            company.projects = company.projects.filter(p => p.id !== id);
+                            company.updatedAt = new Date().toISOString();
+                            return { ok: true };
+                        });
+                        if (out.missing) return sendJson(res, 404, { error: 'Project not found' });
+                        if (out.notEmpty) return sendJson(res, 400, { error: 'This project still has pages - delete or move them first' });
+                        sendJson(res, 200, { success: true });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            if (pathname === '/api/projects/clone' && req.method === 'POST') {
+                readJsonBody(req, async (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    const u = getSessionUser(req);
+                    if (!u) return sendJson(res, 401, { error: 'Not logged in' });
+                    const id = String((b && b.id) || '');
+                    if (!id) return sendJson(res, 400, { error: 'Project id required' });
+                    try {
+                        const snapshot = mainDb.load();
+                        const company = snapshot.companies.find(c => c.ownerId === u.id);
+                        if (!company || !Array.isArray(company.projects)) return sendJson(res, 404, { error: 'Project not found' });
+                        if (!company.projects.some(p => p.id === id)) return sendJson(res, 404, { error: 'Project not found' });
+                        const sourceDrafts = listInstances().filter(n => snapshot.data.draftProject[n] === id);
+                        const created = await mainDb.tx(db => {
+                            const comp = db.companies.find(c => c.ownerId === u.id);
+                            if (!comp || !Array.isArray(comp.projects)) return { missing: true };
+                            const src = comp.projects.find(p => p.id === id);
+                            if (!src) return { missing: true };
+                            const now = new Date().toISOString();
+                            let name = src.name + ' (copy)';
+                            let n = 1;
+                            while (comp.projects.some(p => String(p.name).toLowerCase() === name.toLowerCase())) {
+                                n++;
+                                name = src.name + ' (copy ' + n + ')';
+                            }
+                            const project = { id: crypto.randomUUID(), name, createdAt: now, updatedAt: now };
+                            comp.projects.push(project);
+                            comp.updatedAt = now;
+                            return { ok: true, project: { id: project.id, name: project.name } };
+                        });
+                        if (created.missing) return sendJson(res, 404, { error: 'Project not found' });
+                        const copied = [];
+                        for (const srcId of sourceDrafts) {
+                            try {
+                                const copy = await cloneDraftInto(srcId, created.project.id, u.id);
+                                if (copy) copied.push(copy);
+                            } catch (e) {}
+                        }
+                        sendJson(res, 200, { success: true, project: created.project, drafts: copied });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
             // Name of the page this browser tab is looking at (used for the tab title)
             if (pathname === '/api/view-name' && req.method === 'GET') {
                 const nameDraft = getSessionUser(req) ? getViewDraft(req) : null;
@@ -4222,6 +4332,30 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                         const r = deleteDraft(name);
                         if (!r.ok) return sendJson(res, 400, { error: r.error });
                         sendJson(res, 200, { success: true });
+                    } catch (e) {
+                        sendJson(res, 500, { error: e.message });
+                    }
+                });
+                return;
+            }
+
+            // Duplicate a draft: page content, versions, chat history and settings
+            if (pathname === '/api/drafts/clone' && req.method === 'POST') {
+                readJsonBody(req, async (err, b) => {
+                    if (err) return sendJson(res, 400, { error: err.message });
+                    try {
+                        const u = getSessionUser(req);
+                        if (!u) return sendJson(res, 401, { error: 'Not logged in' });
+                        const name = String((b && b.name) || '').trim();
+                        if (!name) return sendJson(res, 400, { error: 'Draft name required' });
+                        const company = findCompanyByOwner(u.id);
+                        if (!draftOwnedByCompany(name, company)) return sendJson(res, 404, { error: 'Draft not found' });
+                        if (!existsSync(instanceDir(name))) return sendJson(res, 404, { error: 'Draft not found' });
+                        const projectId = mainDb.load().data.draftProject[name] || null;
+                        if (!projectId) return sendJson(res, 400, { error: 'Draft has no project' });
+                        const copy = await cloneDraftInto(name, projectId, u.id);
+                        if (!copy) return sendJson(res, 404, { error: 'Draft not found' });
+                        sendJson(res, 200, { success: true, name: copy.id, label: copy.label });
                     } catch (e) {
                         sendJson(res, 500, { error: e.message });
                     }
@@ -5573,6 +5707,70 @@ function resolveDraftId(name) {
 
 function newDraftId() {
     return 'd-' + Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex');
+}
+
+// Create a copy of a draft: page content, version history, chat history and generation
+// settings are duplicated; the copy is linked to `projectId` under a unique label.
+// Returns { id, label } or null when the source folder does not exist.
+async function cloneDraftInto(sourceId, projectId, userId) {
+    const sourceDir = instanceDir(sourceId);
+    if (!existsSync(sourceDir)) return null;
+    const dbNow = mainDb.load();
+    const srcPage = dbNow.data.pages[sourceId];
+    const srcHtml = srcPage && typeof srcPage.html === 'string' ? srcPage.html : '';
+    const srcVersions = srcPage && Array.isArray(srcPage.versions) ? structuredClone(srcPage.versions) : [];
+    const baseLabel = draftLabel(sourceId);
+    const id = newDraftId();
+    mkdirSync(instanceDir(id), { recursive: true });
+    let label;
+    try {
+        const out = await mainDb.tx(d => {
+            const company = d.companies.find(c => c.ownerId === userId) || null;
+            const wanted = uniqueDraftLabel(d, company, projectId, baseLabel, id);
+            d.data.draftProject[id] = projectId;
+            d.data.draftName[id] = wanted;
+            return { label: wanted };
+        });
+        label = out.label;
+    } catch (err) {
+        try { rmSync(instanceDir(id), { recursive: true, force: true }); } catch (e) {}
+        throw err;
+    }
+    // settings of the copy: same mode / domains as the source; costs start at zero
+    try {
+        const srcCfgPath = path.join(sourceDir, 'yandbox-config.json');
+        const srcCfg = existsSync(srcCfgPath) ? JSON.parse(readFileSync(srcCfgPath, 'utf8')) : {};
+        writeFileSync(path.join(instanceDir(id), 'yandbox-config.json'), JSON.stringify({
+            totalCost: 0,
+            requests: [],
+            generationMode: ['vanilla', 'balanced', 'external'].includes(srcCfg.generationMode) ? srcCfg.generationMode : 'balanced',
+            allowedDomains: Array.isArray(srcCfg.allowedDomains) ? srcCfg.allowedDomains : []
+        }, null, 2));
+    } catch (err) {}
+    // page content + version history
+    try {
+        await mainDb.tx(d => {
+            const now = new Date().toISOString();
+            d.data.pages[id] = { html: srcHtml, updatedAt: now, versions: srcVersions };
+        });
+    } catch (err) {}
+    // chat history
+    try {
+        const srcHist = path.join(sourceDir, 'yandbox-chat-history.json');
+        if (existsSync(srcHist)) copyFileSync(srcHist, path.join(instanceDir(id), 'yandbox-chat-history.json'));
+    } catch (err) {}
+    // base HTML files (seeds only when the page is missing, which it is not)
+    try { if (APP.yandbox) await APP.yandbox.ensureBaseFiles(instanceDir(id)); } catch (err) {}
+    return { id, label };
+}
+
+// First free label for a copy: "<name> (copy)", "<name> (copy 2)", ...
+function uniqueDraftLabel(db, company, projectId, baseName, selfId) {
+    for (let n = 1; n < 1000; n++) {
+        const label = baseName + ' (copy' + (n === 1 ? '' : ' ' + n) + ')';
+        if (!draftLabelTaken(db, company, projectId, label, selfId)) return label;
+    }
+    return baseName + ' (copy ' + Date.now() + ')';
 }
 
 // Models sometimes answer with a sentence (and a ```html fence) before the document.
