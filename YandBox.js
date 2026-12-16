@@ -3671,18 +3671,30 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
 
         for (const file of files) {
             const rootPath = path.join(rootDir, file);
-            if (!existsSync(rootPath)) {
-                const baseName = path.basename(file, '.html');
-                const jsPath = path.join(APP_DIR, '._', `${baseName}.js`);
-                if (existsSync(jsPath)) {
-                    try {
-                        const module = await import(`file://${jsPath}`);
-                        const htmlContent = module.default;
-                        writeFileSync(rootPath, htmlContent, 'utf8');
-                    } catch (err) {
-                        console.error(`Failed to generate ${file}:`, err);
-                        throw err;
-                    }
+            const baseName = path.basename(file, '.html');
+            const jsPath = path.join(APP_DIR, '._', `${baseName}.js`);
+            if (!existsSync(jsPath)) continue;
+
+            // Regenerate the HTML file when it is missing OR when the base JS (chat.js /
+            // index.js / main.js) is newer, so any update in the base files is always
+            // reflected in what gets served (no stale HTML left around on disk).
+            let needRegen = !existsSync(rootPath);
+            if (!needRegen) {
+                try {
+                    const jsStat = statSync(jsPath);
+                    const htmlStat = statSync(rootPath);
+                    if (jsStat.mtimeMs > htmlStat.mtimeMs) needRegen = true;
+                } catch (err) {}
+            }
+            if (needRegen) {
+                try {
+                    const v = Math.floor(statSync(jsPath).mtimeMs);
+                    const module = await import(`file://${jsPath}?v=${v}`);
+                    const htmlContent = module.default;
+                    writeFileSync(rootPath, htmlContent, 'utf8');
+                } catch (err) {
+                    console.error(`Failed to generate ${file}:`, err);
+                    throw err;
                 }
             }
         }
@@ -3710,6 +3722,28 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
                 }
             }
         } catch (err) {}
+    }
+
+    // Lightweight check: if the base JS of the active draft (chat.js / index.js / main.js)
+    // is newer than the HTML file on disk, regenerate the HTML now so the served content
+    // always reflects the latest source - no stale cache on disk even before a restart.
+    async _refreshBaseFilesIfStale() {
+        const files = ['index.html', 'chat.html', 'main.html'];
+        for (const file of files) {
+            const rootPath = path.join(process.cwd(), file);
+            const baseName = path.basename(file, '.html');
+            const jsPath = path.join(APP_DIR, '._', `${baseName}.js`);
+            if (!existsSync(jsPath) || !existsSync(rootPath)) continue;
+            try {
+                const jsStat = statSync(jsPath);
+                const htmlStat = statSync(rootPath);
+                if (jsStat.mtimeMs > htmlStat.mtimeMs) {
+                    const v = Math.floor(jsStat.mtimeMs);
+                    const module = await import(`file://${jsPath}?v=${v}`);
+                    writeFileSync(rootPath, module.default, 'utf8');
+                }
+            } catch (err) {}
+        }
     }
 
     initServer() {
@@ -4232,6 +4266,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             // Chat widget page: same chat.html, with the auth layer injected on the fly (file on disk untouched)
             if (pathname === '/chat.html' && req.method === 'GET' && existsSync('./chat.html')) {
                 try {
+                    await this._refreshBaseFilesIfStale();
                     const chatHtml = readFileSync('./chat.html', 'utf8');
                     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
                     res.end(injectTabScript(injectAuthLayer(chatHtml, getSessionUser(req))));
@@ -4245,8 +4280,9 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             // Serve static files
             if (pathname === '/') {
                 try {
+                    await this._refreshBaseFilesIfStale();
                     const indexHtml = readFileSync('./index.html').toString();
-                    res.writeHead(200, { 'Content-Type': 'text/html' });
+                    res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
                     res.end(injectTabScript(indexHtml));
                 } catch (err) {
                     res.writeHead(500);

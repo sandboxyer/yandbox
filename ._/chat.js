@@ -294,9 +294,15 @@ const html = `<!DOCTYPE html>
         padding: 9px 13px;
         font-size: 13px;
         color: #1e293b;
-        border-radius: 999px;
+        border-radius: 18px;
         outline: none;
         transition: border-color .15s, box-shadow .15s;
+        resize: none;
+        min-height: 34px;
+        max-height: 100px;
+        line-height: 1.4;
+        font-family: inherit;
+        overflow-y: auto;
     }
     #chat-input:focus {
         border-color: #5b7cff;
@@ -335,6 +341,7 @@ const html = `<!DOCTYPE html>
         font-size: 13px;
         line-height: 1.45;
         word-break: break-word;
+        white-space: pre-wrap;
         cursor: auto;
     }
 
@@ -389,6 +396,8 @@ const html = `<!DOCTYPE html>
         text-overflow: ellipsis;
         cursor: pointer;
         outline: none;
+        /* Allow touch drag-to-reorder on mobile without the browser scrolling the strip */
+        touch-action: none;
         transition: background 0.15s, color 0.15s, transform 0.2s cubic-bezier(.2,.8,.2,1), box-shadow 0.2s, opacity 0.2s;
     }
     .yb-chip:hover { background: #dbe4f4; }
@@ -765,7 +774,7 @@ const html = `<!DOCTYPE html>
         <div id="yb-drafts-msg"></div>
         <div id="chat-content"></div>
         <div id="chat-input-area">
-            <input type="text" id="chat-input" placeholder="Type your message…" autocomplete="off">
+            <textarea id="chat-input" placeholder="Type your message…" autocomplete="off" rows="1"></textarea>
             <button id="send-button">➤</button>
         </div>
     </div>
@@ -773,6 +782,10 @@ const html = `<!DOCTYPE html>
 
 <script>
 (function() {
+    // ---------- Touch detection (mobile has different keyboard/input behavior) ----------
+    var YB_TOUCH = false;
+    try { YB_TOUCH = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches); } catch (e) {}
+
     // ---------- DOM references ----------
     const chatIcon = document.getElementById('chat-icon');
     const chatBox = document.getElementById('chat-box');
@@ -887,15 +900,44 @@ const html = `<!DOCTYPE html>
             ybOpenQMenu(c, dr);
         });
         var lpTimer = null;
-        c.addEventListener('touchstart', function(){
+        var tStartX = 0, tStartY = 0, tDragging = false;
+        c.addEventListener('touchstart', function(e){
             clearTimeout(lpTimer);
+            var t = e.touches[0];
+            tStartX = t.clientX;
+            tStartY = t.clientY;
+            tDragging = false;
             lpTimer = setTimeout(function(){
                 ybSuppressChipClick = true;
                 ybOpenQMenu(c, dr);
             }, 500);
         }, { passive: true });
-        c.addEventListener('touchmove', function(){ clearTimeout(lpTimer); });
-        c.addEventListener('touchend', function(){ clearTimeout(lpTimer); });
+        c.addEventListener('touchmove', function(e){
+            clearTimeout(lpTimer);
+            if (tDragging) {
+                if (e.cancelable) e.preventDefault();
+                var t = e.touches[0];
+                ybMoveChipDrag(t.clientX, t.clientY);
+                return;
+            }
+            var t = e.touches[0];
+            var dx = t.clientX - tStartX;
+            var dy = t.clientY - tStartY;
+            if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+                if (e.cancelable) e.preventDefault();
+                tDragging = true;
+                ybStartChipDrag(c, t.clientX, t.clientY);
+                ybMoveChipDrag(t.clientX, t.clientY);
+            }
+        }, { passive: false });
+        c.addEventListener('touchend', function(e){
+            clearTimeout(lpTimer);
+            if (tDragging) {
+                tDragging = false;
+                ybSuppressChipClick = true;
+                ybEndChipDrag();
+            }
+        }, { passive: true });
         return c;
     }
 
@@ -958,6 +1000,7 @@ const html = `<!DOCTYPE html>
         inp.maxLength = 64;
         inp.spellcheck = false;
         inp.setAttribute('autocomplete', 'off');
+        inp.setAttribute('enterkeyhint', 'done');
         chip.appendChild(inp);
         var gear = document.createElement('button');
         gear.type = 'button';
@@ -970,6 +1013,7 @@ const html = `<!DOCTYPE html>
         function finish(save) {
             if (done) return;
             done = true;
+            try { inp.blur(); } catch (e) {}
             var v = ybClean(inp.value);
             if (save && v && v !== ybLabel(name)) ybRenameDraft(name, v);
             else ybRenderStrip();
@@ -980,11 +1024,12 @@ const html = `<!DOCTYPE html>
             e.stopPropagation();
             if (done) return;
             done = true;
+            try { inp.blur(); } catch (err) {}
             ybRenderStrip();
             ybOpenManage(name);
         });
         inp.addEventListener('keydown', function(e){
-            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            if (e.key === 'Enter' || e.keyCode === 13) { e.preventDefault(); finish(true); }
             else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
             e.stopPropagation();
         });
@@ -1008,6 +1053,7 @@ const html = `<!DOCTYPE html>
         inp.maxLength = 64;
         inp.spellcheck = false;
         inp.setAttribute('autocomplete', 'off');
+        inp.setAttribute('enterkeyhint', 'done');
         chip.appendChild(inp);
         draftsStrip.insertBefore(chip, draftsStrip.firstChild);
         ybLayoutStrip();
@@ -1016,6 +1062,7 @@ const html = `<!DOCTYPE html>
         function finish(save) {
             if (done) return;
             done = true;
+            try { inp.blur(); } catch (e) {}
             var v = ybClean(inp.value);
             if (save && v) {
                 ybCreateDraft(v);
@@ -1025,11 +1072,13 @@ const html = `<!DOCTYPE html>
             }
         }
         inp.addEventListener('keydown', function(e){
-            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            if (e.key === 'Enter' || e.keyCode === 13) { e.preventDefault(); finish(true); }
             else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
             e.stopPropagation();
         });
-        inp.addEventListener('blur', function(){ finish(false); });
+        // Mobile: dismissing the keyboard fires blur - treat that as confirm so the page is
+        // created with the typed name (never left as "draft-x"). Desktop keeps cancel-on-blur.
+        inp.addEventListener('blur', function(){ finish(YB_TOUCH); });
         inp.focus();
         inp.select();
     }
@@ -1176,6 +1225,7 @@ const html = `<!DOCTYPE html>
         inp.maxLength = 80;
         inp.spellcheck = false;
         inp.setAttribute('autocomplete', 'off');
+        inp.setAttribute('enterkeyhint', 'done');
         strip.appendChild(inp);
         strip.scrollLeft = strip.scrollWidth;
         inp.focus();
@@ -1183,16 +1233,18 @@ const html = `<!DOCTYPE html>
         function finish(save) {
             if (done) return;
             done = true;
+            try { inp.blur(); } catch (e) {}
             var v = ybClean(inp.value);
             if (inp.parentNode) inp.parentNode.removeChild(inp);
             if (save && v) ybCreateProject(v);
         }
         inp.addEventListener('keydown', function(e){
-            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            if (e.key === 'Enter' || e.keyCode === 13) { e.preventDefault(); finish(true); }
             else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
             e.stopPropagation();
         });
-        inp.addEventListener('blur', function(){ finish(false); });
+        // Mobile: keyboard dismissal (blur) confirms the project name just like Enter
+        inp.addEventListener('blur', function(){ finish(YB_TOUCH); });
     }
 
     function ybCreateProject(name) {
@@ -1725,9 +1777,20 @@ const html = `<!DOCTYPE html>
     if (createDraftBtn) createDraftBtn.addEventListener('click', function(){
         ybCreateDraft(newDraftInput ? newDraftInput.value : '');
     });
-    if (newDraftInput) newDraftInput.addEventListener('keypress', function(e){
-        if (e.key === 'Enter') { e.preventDefault(); ybCreateDraft(newDraftInput.value); }
-    });
+    if (newDraftInput) {
+        newDraftInput.setAttribute('enterkeyhint', 'done');
+        newDraftInput.addEventListener('keydown', function(e){
+            if (e.key === 'Enter' || e.keyCode === 13) {
+                e.preventDefault();
+                e.stopPropagation();
+                var v = ybClean(newDraftInput.value);
+                if (v) {
+                    try { newDraftInput.blur(); } catch (err) {}
+                    ybCreateDraft(v);
+                }
+            }
+        });
+    }
     document.addEventListener('keydown', function(e){
         if (e.key === 'Escape' && draftsPanel && draftsPanel.classList.contains('open')) ybHideDrafts();
         if (e.key === 'Escape' && ybQMenu) ybCloseQMenu();
@@ -2089,6 +2152,7 @@ const html = `<!DOCTYPE html>
         userMsgDiv.textContent = 'You: ' + message;
         chatContent.appendChild(userMsgDiv);
         chatInput.value = '';
+        chatInput.style.height = '';
 
         aiMessageContainer = null;
 
@@ -2122,7 +2186,7 @@ const html = `<!DOCTYPE html>
                             chatInput.disabled = false;
                             sendButton.disabled = false;
                             responseBeingProcessed = false;
-                            chatInput.focus();
+                            if (!YB_TOUCH) chatInput.focus();
                             saveChatState();
                             return;
                         }
@@ -2158,12 +2222,24 @@ const html = `<!DOCTYPE html>
     }
 
     sendButton.addEventListener('click', sendMessage);
-    chatInput.addEventListener('keypress', (e) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
-            e.preventDefault();
-            sendMessage();
+    chatInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.keyCode === 13) {
+            // Mobile: Enter/Go inserts a newline (default textarea behavior).
+            // Sending is done exclusively through the send button so the keyboard
+            // can be dismissed without dispatching the message.
+            if (YB_TOUCH) return;
+            if (!e.shiftKey) {
+                e.preventDefault();
+                sendMessage();
+            }
         }
     });
+    // Keep the textarea height in sync with its content (auto-grow up to 100px)
+    function ybAutoResizeChatInput() {
+        chatInput.style.height = 'auto';
+        chatInput.style.height = Math.min(Math.max(chatInput.scrollHeight, 34), 100) + 'px';
+    }
+    chatInput.addEventListener('input', ybAutoResizeChatInput);
 
     loadChatState();
 

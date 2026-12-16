@@ -1,4 +1,5 @@
 node_modules
+/test
 struct_parts
 struct.txt
 .env
