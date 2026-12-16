@@ -3528,7 +3528,7 @@ EXTERNAL RESOURCES GUIDELINES (EXTERNAL MODE):
             
             console.log('\x1b[36m' + bot + '\x1b[0m');
             if (process.stdin.isTTY) {
-                console.log(' \x1b[33mTab\x1b[0m menu \x1b[90m·\x1b[0m \x1b[33mi\x1b[0m instance \x1b[90m·\x1b[0m \x1b[33ms\x1b[0m config \x1b[90m·\x1b[0m \x1b[33mm\x1b[0m model \x1b[90m·\x1b[0m \x1b[33mq\x1b[0m quit');
+                console.log(' \x1b[33mTab\x1b[0m menu \x1b[90m·\x1b[0m \x1b[33ms\x1b[0m config \x1b[90m·\x1b[0m \x1b[33mm\x1b[0m model \x1b[90m·\x1b[0m \x1b[33mq\x1b[0m quit');
             }
             if (APP.notice) console.log('\n ' + APP.notice);
         };
@@ -5622,7 +5622,7 @@ function menuInfoLines() {
     const lines = [];
     lines.push('  \x1b[90mInstance\x1b[0m  ' + (APP.name
         ? '\x1b[36m' + clip(draftLabel(APP.name), 28) + '\x1b[0m \x1b[90m· locked by this process\x1b[0m'
-        : '\x1b[33mnone - press i to open or create one\x1b[0m'));
+        : '\x1b[33mnone\x1b[0m'));
     if (y) {
         lines.push('  \x1b[90mCost    \x1b[0m  \x1b[31m$' + y.totalCost.toFixed(8) + '\x1b[0m \x1b[90mtotal ·\x1b[0m \x1b[31m$' +
             y.sessionCost.toFixed(8) + '\x1b[0m \x1b[90msession\x1b[0m');
@@ -6192,7 +6192,6 @@ async function actQuit() {
 
 const MENU_ITEMS = [
     { keyLabel: 'Tab', label: 'Status & cost',          run: () => 'status' },
-    { key: 'i', keyLabel: 'i', label: 'Open / switch instance', run: actSwitchInstance },
     { key: 's', keyLabel: 's', label: 'Select configuration',   run: actSelectConfig },
     { key: 'm', keyLabel: 'm', label: 'Change model',           run: actChangeModel },
     { key: 'a', keyLabel: 'a', label: 'Add configuration',      run: actAddConfig },
@@ -6230,7 +6229,7 @@ async function menuScreen() {
     const next = await (pick || MENU_ITEMS[0]).run();
     if (next === 'status') {
         if (APP.yandbox) return 'status';
-        setNotice('Open an instance first - press i', false);
+        setNotice('Open an instance first', false);
     }
     return 'menu';
 }
@@ -6831,7 +6830,7 @@ function ovBody(w, maxBody) {
         L.push(lab('ACTIVITY') + (gen ? '\x1b[33m' + gen + ' generating\x1b[0m' : dbG('idle')) +
             dbG('   drafts ') + insts.length + dbG('   browsers ') + y.sseClients.size);
     } else {
-        L.push(lab('SERVER') + '\x1b[33mNo instance open - press i to open or create one\x1b[0m');
+        L.push(lab('SERVER') + '\x1b[33mNo instance open\x1b[0m');
     }
     L.push(sep);
     L.push(lab('COST') + '\x1b[31m' + dbMoney(allCost) + '\x1b[0m' + dbG(' total (all ' + insts.length + ' drafts)'));
@@ -6877,7 +6876,7 @@ function dbBody(tab, w) {
         const insts = dbInstances();
         const allCost = insts.reduce((a, i) => a + (i.cost || 0), 0);
         if (!y) {
-            L.push('\x1b[33mNo instance open - press i to open or create one\x1b[0m');
+            L.push('\x1b[33mNo instance open\x1b[0m');
         } else {
             const mc = modeColors[y.generationMode] || '\x1b[37m';
             const costs = y.requests.map(r => r.cost || 0);
@@ -6982,7 +6981,7 @@ function dbBody(tab, w) {
         L.push(dbG('drafts are created, switched, renamed and deleted from the chat widget'));
     } else {
         if (!y) {
-            L.push('\x1b[33mNo instance open - press i to open or create one\x1b[0m');
+            L.push('\x1b[33mNo instance open\x1b[0m');
         } else {
             const reqs = y.requests;
             const tokens = reqs.reduce((a, r) => a + (r.tokens || 0), 0);
@@ -7007,7 +7006,7 @@ function dbBody(tab, w) {
 }
 
 function dbFooter(tab) {
-    const nav = dbK('Tab') + dbG('/') + dbK('←→') + dbG('/') + dbK('1-6') + dbG(' switch  ') + (tab === 0 ? '' : dbK('i') + dbG(' instance  ')) + dbK('q') + dbG(' quit');
+    const nav = dbK('Tab') + dbG('/') + dbK('←→') + dbG('/') + dbK('1-6') + dbG(' switch  ') + dbK('q') + dbG(' quit');
     let own = '';
     if (tab === 1) own = dbK('↑↓') + dbG(' select  ') + dbK('Enter') + dbG(' open  ') + dbK('/') + dbG(' search  ') + dbK('n') + dbG(' new  ') + dbK('p') + dbG(' password  ') + dbK('o') + dbG(' sign out  ') + dbK('d') + dbG(' delete');
     else if (tab === 2) own = dbK('s') + dbG(' select  ') + dbK('m') + dbG(' model  ') + dbK('a') + dbG(' add  ') + dbK('d') + dbG(' delete  ') + dbK('g') + dbG(' mode  ') + dbK('e') + dbG(' domain');
@@ -7192,7 +7191,7 @@ async function actUserSearch() {
 
 function actCycleMode() {
     const y = APP.yandbox;
-    if (!y) return setNotice('Open an instance first - press i', false);
+    if (!y) return setNotice('Open an instance first', false);
     if (generationBusy()) return;
     const modes = ['vanilla', 'balanced', 'external'];
     y.generationMode = modes[(modes.indexOf(y.generationMode) + 1) % modes.length];
@@ -7202,7 +7201,7 @@ function actCycleMode() {
 
 function actClearChat() {
     const y = APP.yandbox;
-    if (!y) return setNotice('Open an instance first - press i', false);
+    if (!y) return setNotice('Open an instance first', false);
     y.clearChatHistory();
     setNotice('Chat history cleared');
 }
