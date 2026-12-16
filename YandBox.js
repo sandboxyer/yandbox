@@ -6809,10 +6809,9 @@ function dbBody(tab, w) {
 }
 
 function dbFooter(tab) {
-    const nav = dbK('Tab') + dbG('/') + dbK('←→') + dbG('/') + dbK('1-6') + dbG(' switch  ') + dbK('i') + dbG(' instance  ') + dbK('q') + dbG(' quit');
+    const nav = dbK('Tab') + dbG('/') + dbK('←→') + dbG('/') + dbK('1-6') + dbG(' switch  ') + (tab === 0 ? '' : dbK('i') + dbG(' instance  ')) + dbK('q') + dbG(' quit');
     let own = '';
-    if (tab === 0) own = dbK('g') + dbG(' mode  ') + dbK('c') + dbG(' clear chat history');
-    else if (tab === 1) own = dbK('↑↓') + dbG(' select  ') + dbK('Enter') + dbG(' open  ') + dbK('/') + dbG(' search  ') + dbK('n') + dbG(' new  ') + dbK('p') + dbG(' password  ') + dbK('o') + dbG(' sign out  ') + dbK('d') + dbG(' delete');
+    if (tab === 1) own = dbK('↑↓') + dbG(' select  ') + dbK('Enter') + dbG(' open  ') + dbK('/') + dbG(' search  ') + dbK('n') + dbG(' new  ') + dbK('p') + dbG(' password  ') + dbK('o') + dbG(' sign out  ') + dbK('d') + dbG(' delete');
     else if (tab === 2) own = dbK('s') + dbG(' select  ') + dbK('m') + dbG(' model  ') + dbK('a') + dbG(' add  ') + dbK('d') + dbG(' delete  ') + dbK('g') + dbG(' mode  ') + dbK('e') + dbG(' domain');
     else if (tab === 3) own = dbG('Drafts are created & switched from the chat widget');
     else if (tab === 5) own = dbmKeys();
@@ -7053,10 +7052,7 @@ async function dashboardScreen() {
         else if (k.name === 'left') DB_STATE.tab = (tab + n - 1) % n;
         else if (/^[1-6]$/.test(k.ch || '')) DB_STATE.tab = Number(k.ch) - 1;
         else if (k.name === 'q') await run(actQuit);
-        else if (tab === 0) {
-            if (k.name === 'g') await run(actCycleMode);
-            else if (k.name === 'c') await run(actClearChat);
-        } else if (tab === 1) {
+        else if (tab === 1) {
             if (k.name === 'up') DB_STATE.userCursor = Math.max(0, (DB_STATE.userCursor || 0) - 1);
             else if (k.name === 'down') DB_STATE.userCursor = (DB_STATE.userCursor || 0) + 1;
             else if (k.name === 'return' || k.name === 'enter') actUserOpen();
